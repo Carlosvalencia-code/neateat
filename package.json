@@ -1,0 +1,28 @@
+{
+  "name": "neateat-peru-mvp",
+  "version": "0.1.0",
+  "description": "Planificador semanal de comidas y nutrición en Soles (S/) para el contexto peruano (TPCA INS/CENAN)",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "start": "node --experimental-strip-types apps/neateat-peru/src/server.ts",
+    "dev": "node --experimental-strip-types apps/neateat-peru/src/server.ts",
+    "test": "node --test --experimental-strip-types packages/nutrition-core/tests/nutrition.test.ts apps/neateat-peru/tests/webapp.test.ts"
+  },
+  "keywords": [
+    "nutrition",
+    "meal-planner",
+    "peru",
+    "tpca",
+    "ins-cenan",
+    "budget",
+    "webapp",
+    "vercel",
+    "sqlite"
+  ],
+  "author": "Carlos Valencia",
+  "license": "MIT"
+}

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.vercel/
+.env
+.env.local
+.env.*.local
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+apps/neateat-peru/data/
+.DS_Store
