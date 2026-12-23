@@ -15,16 +15,22 @@ import type {
 
 const DAY_LABELS = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo'];
 
-const SLOT_KCAL_SHARE: Record<MealSlotType, number> = {
+const BASE_SLOT_WEIGHTS: Record<MealSlotType, number> = {
   desayuno: 0.24,
-  almuerzo: 0.38,
+  media_manana: 0.11,
+  almuerzo: 0.36,
+  snack: 0.12,
   cena: 0.25,
-  snack: 0.13,
 };
 
-/**
- * Estima el costo de 1 porción de receta según el canal peruano elegido (Mercado vs Supermercado).
- */
+function normalizeText(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
 export function estimateRecipeCostPerServing(
   recipe: Recipe,
   channel: ShoppingChannel = 'mercado'
@@ -42,15 +48,11 @@ export function estimateRecipeCostPerServing(
   return Number(total.toFixed(2));
 }
 
-/**
- * Validación estricta a nivel de cada ingrediente (resuelve el bug reportado en NeatEat
- * donde filtros como "vegano" o alergias fallaban por depender solo de etiquetas manuales).
- */
 export function isRecipeCompatible(
   recipe: Recipe,
   dietStyle: DietStyle,
   allergies: Allergen[],
-  excludedIngredients: string[],
+  dislikedOrForbidden: string[],
   availableAppliances: Appliance[],
   slotType?: MealSlotType
 ): boolean {
@@ -58,7 +60,6 @@ export function isRecipeCompatible(
     return false;
   }
 
-  // 1. Electrodomésticos requeridos deben estar disponibles en el hogar
   const applianceSet = new Set(availableAppliances);
   for (const req of recipe.appliancesRequired) {
     if (!applianceSet.has(req)) {
@@ -66,11 +67,13 @@ export function isRecipeCompatible(
     }
   }
 
-  // 2. Revisar cada ingrediente contra alergias, exclusiones y dieta estricta
   const allergySet = new Set(allergies);
-  const excludedNormalized = excludedIngredients
-    .map((s) => s.trim().toLowerCase())
-    .filter((s) => s.length > 0);
+  const excludedTerms = dislikedOrForbidden.map(normalizeText).filter((s) => s.length > 0);
+  const recipeTitleNorm = normalizeText(recipe.name);
+
+  if (excludedTerms.some((term) => recipeTitleNorm.includes(term))) {
+    return false;
+  }
 
   for (const ing of recipe.ingredients) {
     const item = INGREDIENT_BY_ID.get(ing.ingredientId);
@@ -82,9 +85,9 @@ export function isRecipeCompatible(
       }
     }
 
-    if (excludedNormalized.length > 0) {
-      const haystack = `${item.name} ${item.aliases.join(' ')}`.toLowerCase();
-      if (excludedNormalized.some((term) => haystack.includes(term))) {
+    if (excludedTerms.length > 0) {
+      const haystack = normalizeText(`${item.id} ${item.name} ${item.aliases.join(' ')}`);
+      if (excludedTerms.some((term) => item.id === term || haystack.includes(term))) {
         return false;
       }
     }
@@ -92,6 +95,8 @@ export function isRecipeCompatible(
     if (dietStyle === 'vegana') {
       if (
         item.originTags.includes('carne_ave') ||
+        item.originTags.includes('carne_roja') ||
+        item.originTags.includes('cerdo') ||
         item.originTags.includes('pescado_marisco') ||
         item.originTags.includes('lacteo') ||
         item.originTags.includes('huevo')
@@ -101,6 +106,8 @@ export function isRecipeCompatible(
     } else if (dietStyle === 'vegetariana') {
       if (
         item.originTags.includes('carne_ave') ||
+        item.originTags.includes('carne_roja') ||
+        item.originTags.includes('cerdo') ||
         item.originTags.includes('pescado_marisco')
       ) {
         return false;
@@ -109,10 +116,13 @@ export function isRecipeCompatible(
       if (item.originTags.includes('gluten') || item.allergens.includes('gluten')) {
         return false;
       }
+    } else if (dietStyle === 'suave_gastritis') {
+      if (item.originTags.includes('picante') || item.originTags.includes('citrico')) {
+        return false;
+      }
     }
   }
 
-  // 3. Reglas de perfil nutricional de dieta (con fallback elegante para baja_carbo/alta_proteina)
   if (dietStyle === 'baja_carbo' && !recipe.dietTags.includes('baja_carbo') && recipe.carbsG > 38) {
     return false;
   }
@@ -126,12 +136,14 @@ export function getCompatibleRecipesForSlot(
   extraRecipes: Recipe[] = []
 ): Recipe[] {
   const allRecipes = [...PERUVIAN_RECIPES, ...extraRecipes];
+  const excludedAll = [...config.dislikedIngredients, ...config.forbiddenFoodsCustom];
+
   const strictMatches = allRecipes.filter((r) =>
     isRecipeCompatible(
       r,
       config.dietStyle,
       config.allergies,
-      config.excludedIngredients,
+      excludedAll,
       config.appliances,
       slotType
     )
@@ -141,14 +153,29 @@ export function getCompatibleRecipesForSlot(
     return strictMatches;
   }
 
-  // Fallback suave: mantener siempre alergias, dieta animal y exclusiones, relajando solo electrodomésticos/carbo estricto
+  // Fallback manteniendo SIEMPRE alergias, alimentos no deseados y dieta ética/médica; relaja solo equipo/baja_carbo
   return allRecipes.filter((r) =>
     isRecipeCompatible(
       r,
       config.dietStyle === 'baja_carbo' ? 'balanceada' : config.dietStyle,
       config.allergies,
-      config.excludedIngredients,
-      ['cocina_gas', 'arrocera', 'licuadora', 'sarten', 'horno', 'air_fryer', 'microondas'],
+      excludedAll,
+      [
+        'cocina_gas',
+        'sarten',
+        'olla_presion',
+        'arrocera',
+        'licuadora',
+        'procesador',
+        'air_fryer',
+        'horno',
+        'microondas',
+        'sandwichera',
+        'vaporera',
+        'hervidor',
+        'batidora',
+        'parrilla',
+      ],
       slotType
     )
   );
@@ -159,7 +186,8 @@ function scoreCandidate(
   slotTargetKcal: number,
   targetSlotBudgetPen: number,
   config: HouseholdConfig,
-  recentIds: Set<string>
+  recentIds: Set<string>,
+  pantrySet: Set<string>
 ): number {
   const costPerPerson = estimateRecipeCostPerServing(recipe, config.channel);
   const householdFactor = getHouseholdServingsFactor(config.adults, config.children);
@@ -170,7 +198,6 @@ function scoreCandidate(
 
   let score = 100 - kcalDiffRatio * 45;
 
-  // Penalizar exceso sobre el presupuesto por comida
   if (budgetRatio > 1.0) {
     score -= (budgetRatio - 1.0) * 55;
   } else {
@@ -181,9 +208,17 @@ function scoreCandidate(
     score += recipe.proteinG * 0.65;
   } else if (config.dietStyle === 'economica_criolla') {
     score += Math.max(0, 12 - costPerPerson) * 2.5;
+  } else if (config.dietStyle === 'antianemia') {
+    score += recipe.ironMg * 4.5;
   }
 
-  // Variedad semanal (sin repetir días consecutivos)
+  // Impulso cuando el usuario ya tiene varios ingredientes en su casa
+  if (pantrySet.size > 0 && recipe.ingredients.length > 0) {
+    const matched = recipe.ingredients.filter((i) => pantrySet.has(i.ingredientId)).length;
+    const ratio = matched / recipe.ingredients.length;
+    score += ratio * 28;
+  }
+
   if (recentIds.has(recipe.id)) {
     score -= 38;
   }
@@ -194,8 +229,7 @@ function scoreCandidate(
 function computeServingsMultiplier(recipeKcal: number, slotTargetKcal: number): number {
   if (recipeKcal <= 0) return 1;
   const raw = slotTargetKcal / recipeKcal;
-  // Acotar multiplicador a porciones realistas en hogar peruano (0.75x a 1.35x)
-  const clamped = Math.max(0.75, Math.min(1.35, raw));
+  const clamped = Math.max(0.75, Math.min(1.4, raw));
   return Number((Math.round(clamped * 4) / 4).toFixed(2));
 }
 
@@ -232,19 +266,34 @@ function buildPlannedMeal(
   };
 }
 
-/**
- * Genera el plan semanal completo (7 días × 4 tiempos de comida) ajustado a presupuesto en Soles,
- * meta calórica diaria (±8% objetivo) y modo Meal Prep opcional.
- */
+function computeSlotShares(activeSlots: MealSlotType[]): Record<MealSlotType, number> {
+  const sum = activeSlots.reduce((acc, s) => acc + (BASE_SLOT_WEIGHTS[s] ?? 0.2), 0) || 1;
+  const shares = { ...BASE_SLOT_WEIGHTS };
+  for (const s of activeSlots) {
+    shares[s] = (BASE_SLOT_WEIGHTS[s] ?? 0.2) / sum;
+  }
+  return shares;
+}
+
 export function generateWeeklyMealPlan(
   config: HouseholdConfig,
-  extraRecipes: Recipe[] = []
+  extraRecipes: Recipe[] = [],
+  pantryIds: string[] = []
 ): WeeklyPlan {
   const householdServings = getHouseholdServingsFactor(config.adults, config.children);
   const targetDailyKcal = config.targets.targetKcal;
   const dailyBudgetPen = config.weeklyBudgetPen / 7;
+  const pantrySet = new Set(pantryIds);
 
-  const slots: MealSlotType[] = ['desayuno', 'almuerzo', 'cena', 'snack'];
+  const orderedDefaultSlots: MealSlotType[] = ['desayuno', 'media_manana', 'almuerzo', 'snack', 'cena'];
+  const activeSet = new Set(
+    config.activeMealSlots && config.activeMealSlots.length > 0
+      ? config.activeMealSlots
+      : ['desayuno', 'almuerzo', 'cena', 'snack']
+  );
+  const slots = orderedDefaultSlots.filter((s) => activeSet.has(s));
+  const slotShares = computeSlotShares(slots);
+
   const candidatesBySlot = new Map<MealSlotType, Recipe[]>();
   for (const slot of slots) {
     candidatesBySlot.set(slot, getCompatibleRecipesForSlot(config, slot, extraRecipes));
@@ -254,7 +303,6 @@ export function generateWeeklyMealPlan(
   const lastUsedBySlot = new Map<MealSlotType, string[]>();
   for (const s of slots) lastUsedBySlot.set(s, []);
 
-  // Para Meal Prep en almuerzo/cena: cocinar cada 2 días (Lunes->Martes, Miércoles->Jueves, Viernes->Sábado)
   const prevDayMealBySlot = new Map<MealSlotType, { recipe: Recipe; multiplier: number }>();
 
   for (let dayIndex = 0; dayIndex < 7; dayIndex++) {
@@ -263,18 +311,12 @@ export function generateWeeklyMealPlan(
 
     for (let idx = 0; idx < slots.length; idx++) {
       const slot = slots[idx];
-      const baseSlotKcal = targetDailyKcal * SLOT_KCAL_SHARE[slot];
-      // Compensar pequeñas desviaciones acumuladas en el último slot fuerte del día
-      const remainingShare = slots
-        .slice(idx)
-        .reduce((acc, s) => acc + SLOT_KCAL_SHARE[s], 0);
+      const baseSlotKcal = targetDailyKcal * slotShares[slot];
+      const remainingShare = slots.slice(idx).reduce((acc, s) => acc + slotShares[s], 0);
       const remainingTarget = Math.max(150, targetDailyKcal - runningDayKcal);
       const adaptiveSlotKcal =
-        idx === 0
-          ? baseSlotKcal
-          : (remainingTarget * SLOT_KCAL_SHARE[slot]) / remainingShare;
+        idx === 0 ? baseSlotKcal : (remainingTarget * slotShares[slot]) / remainingShare;
 
-      // En Meal Prep, días impares (Mar, Jue, Sáb) reutilizan almuerzo/cena del día anterior
       if (
         config.mealPrepMode &&
         (slot === 'almuerzo' || slot === 'cena') &&
@@ -300,11 +342,11 @@ export function generateWeeklyMealPlan(
       const pool = candidatesBySlot.get(slot) || [];
       const recentList = lastUsedBySlot.get(slot) || [];
       const recentSet = new Set(recentList.slice(-2));
-      const targetSlotBudgetPen = dailyBudgetPen * SLOT_KCAL_SHARE[slot];
+      const targetSlotBudgetPen = dailyBudgetPen * slotShares[slot];
 
       const ranked = [...pool].sort((a, b) => {
-        const sb = scoreCandidate(b, adaptiveSlotKcal, targetSlotBudgetPen, config, recentSet);
-        const sa = scoreCandidate(a, adaptiveSlotKcal, targetSlotBudgetPen, config, recentSet);
+        const sb = scoreCandidate(b, adaptiveSlotKcal, targetSlotBudgetPen, config, recentSet, pantrySet);
+        const sa = scoreCandidate(a, adaptiveSlotKcal, targetSlotBudgetPen, config, recentSet, pantrySet);
         return sb - sa;
       });
 
@@ -350,7 +392,7 @@ export function generateWeeklyMealPlan(
     });
   }
 
-  return recalculateWeeklyTotals(days, config);
+  return recalculateWeeklyTotals(days, config, extraRecipes);
 }
 
 export function recalculateWeeklyTotals(
@@ -375,12 +417,10 @@ export function recalculateWeeklyTotals(
     for (const m of day.meals) {
       const rec = recipeMap.get(m.recipeId);
       if (rec) {
-        const mCost =
+        totalMercadoCostPen +=
           estimateRecipeCostPerServing(rec, 'mercado') * m.servingsMultiplier * m.householdServings;
-        const sCost =
+        totalSuperCostPen +=
           estimateRecipeCostPerServing(rec, 'plaza_vea') * m.servingsMultiplier * m.householdServings;
-        totalMercadoCostPen += mCost;
-        totalSuperCostPen += sCost;
       }
     }
 
@@ -418,9 +458,6 @@ export function recalculateWeeklyTotals(
   };
 }
 
-/**
- * Permite intercambiar (Swap) un plato específico del plan semanal por otra receta elegida.
- */
 export function swapMealInPlan(
   plan: WeeklyPlan,
   dayIndex: number,
@@ -430,7 +467,10 @@ export function swapMealInPlan(
   extraRecipes: Recipe[] = []
 ): WeeklyPlan {
   const householdServings = getHouseholdServingsFactor(config.adults, config.children);
-  const slotTargetKcal = config.targets.targetKcal * SLOT_KCAL_SHARE[slotType];
+  const slotShares = computeSlotShares(
+    config.activeMealSlots?.length ? config.activeMealSlots : ['desayuno', 'almuerzo', 'cena', 'snack']
+  );
+  const slotTargetKcal = config.targets.targetKcal * (slotShares[slotType] ?? 0.25);
   const multiplier = computeServingsMultiplier(newRecipe.kcal, slotTargetKcal);
 
   const newDays = plan.days.map((day) => {

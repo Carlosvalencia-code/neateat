@@ -1,10 +1,7 @@
 import { getChannelPriceFactor } from './calculator.ts';
 import { INGREDIENT_BY_ID, PERUVIAN_INGREDIENTS, PERUVIAN_RECIPES } from './catalog.ts';
-import type { PantryMatch, Recipe, RecipeIngredient, ShoppingChannel } from './types.ts';
+import type { MealSlotType, PantryMatch, Recipe, RecipeIngredient, ShoppingChannel } from './types.ts';
 
-/**
- * Extrae ingredientes reconocidos desde texto libre (simula escáner de nevera o nota rápida).
- */
 export function detectIngredientsFromText(rawText: string): string[] {
   const normalized = rawText
     .toLowerCase()
@@ -29,10 +26,6 @@ export function detectIngredientsFromText(rawText: string): string[] {
   return [...found];
 }
 
-/**
- * Ranquea recetas según los ingredientes disponibles en refrigerador o despensa,
- * calculando el porcentaje de cobertura y el ahorro real en Soles.
- */
 export function matchRecipesByPantry(
   pantryIngredientIds: string[],
   channel: ShoppingChannel = 'mercado',
@@ -78,15 +71,22 @@ export function matchRecipesByPantry(
   );
 }
 
-/**
- * Importador estructurado de recetas desde texto pegado o URL (ingeniería inversa del Cookbook Importer de NeatEat).
- */
+function sanitizeHttpUrl(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return undefined;
+}
+
 export function parseImportedRecipe(input: {
   title: string;
   rawIngredientsText: string;
   rawStepsText: string;
-  slotType?: 'desayuno' | 'almuerzo' | 'cena' | 'snack';
+  slotTypes?: MealSlotType[];
   sourceUrl?: string;
+  videoUrl?: string;
+  blogUrl?: string;
 }): Recipe {
   const detectedIds = detectIngredientsFromText(input.rawIngredientsText);
   const lines = input.rawIngredientsText
@@ -122,7 +122,6 @@ export function parseImportedRecipe(input: {
     .map((s) => s.replace(/^\d+[\).\-\s]+/, '').trim())
     .filter(Boolean);
 
-  // Estimación calórica proporcional a los insumos detectados
   const estimatedKcal = Math.max(240, Math.min(720, 140 + ingredients.length * 95));
   const estimatedProtein = Math.round((estimatedKcal * 0.26) / 4);
   const estimatedCarbs = Math.round((estimatedKcal * 0.44) / 4);
@@ -131,11 +130,11 @@ export function parseImportedRecipe(input: {
   return {
     id: `custom_${Date.now()}`,
     name: input.title.trim() || 'Receta importada casera',
-    slotTypes: [input.slotType || 'almuerzo'],
-    cuisineTag: 'Importada al Recetario',
+    slotTypes: input.slotTypes && input.slotTypes.length > 0 ? input.slotTypes : ['almuerzo'],
+    cuisineTag: 'Receta Propia',
     description: input.sourceUrl
       ? `Importada desde ${input.sourceUrl}`
-      : 'Receta estructurada automáticamente desde texto.',
+      : 'Receta agregada al recetario personal.',
     prepMin: 10,
     cookMin: 15,
     appliancesRequired: ['cocina_gas'],
@@ -152,6 +151,8 @@ export function parseImportedRecipe(input: {
     ingredients,
     imageEmoji: '📖',
     accentColor: '#65A30D',
-    sourceUrl: input.sourceUrl,
+    sourceUrl: sanitizeHttpUrl(input.sourceUrl),
+    videoUrl: sanitizeHttpUrl(input.videoUrl),
+    blogUrl: sanitizeHttpUrl(input.blogUrl),
   };
 }

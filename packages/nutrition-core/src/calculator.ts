@@ -34,7 +34,6 @@ export function calculateMacroTargets(
       ? Math.round(profile.customKcalTarget)
       : tdee + (GOAL_KCAL_DELTA[profile.goal] ?? 0);
 
-  // Piso mínimo seguro para evitar déficits extremos
   const minFloor = profile.sex === 'M' ? 1400 : 1200;
   const targetKcal = Math.max(minFloor, Math.min(4200, rawTarget));
 

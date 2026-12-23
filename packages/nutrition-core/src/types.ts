@@ -11,22 +11,47 @@ export type DietStyle =
   | 'vegetariana'
   | 'vegana'
   | 'baja_carbo'
-  | 'sin_gluten';
+  | 'sin_gluten'
+  | 'antianemia'
+  | 'suave_gastritis';
 
 export type ShoppingChannel = 'mercado' | 'plaza_vea' | 'metro' | 'tottus' | 'mass';
 
 export type Appliance =
   | 'cocina_gas'
+  | 'sarten'
+  | 'olla_presion'
   | 'arrocera'
   | 'licuadora'
-  | 'sarten'
-  | 'horno'
+  | 'procesador'
   | 'air_fryer'
-  | 'microondas';
+  | 'horno'
+  | 'microondas'
+  | 'sandwichera'
+  | 'vaporera'
+  | 'hervidor'
+  | 'batidora'
+  | 'parrilla';
 
-export type Allergen = 'lacteos' | 'huevo' | 'gluten' | 'mani' | 'mariscos' | 'pescado' | 'soya';
+export type Allergen =
+  | 'lacteos'
+  | 'huevo'
+  | 'gluten'
+  | 'pescado'
+  | 'mariscos'
+  | 'mani'
+  | 'frutos_secos'
+  | 'soya'
+  | 'picante'
+  | 'citricos'
+  | 'carnes_rojas'
+  | 'cerdo'
+  | 'menestras'
+  | 'azucar_anadida'
+  | 'alto_sodio'
+  | 'cafeina';
 
-export type MealSlotType = 'desayuno' | 'almuerzo' | 'cena' | 'snack';
+export type MealSlotType = 'desayuno' | 'media_manana' | 'almuerzo' | 'snack' | 'cena';
 
 export type AisleCategory =
   | 'Verduras y Tubérculos'
@@ -39,17 +64,22 @@ export type AisleCategory =
 export type IngredientOriginTag =
   | 'vegetal'
   | 'carne_ave'
+  | 'carne_roja'
+  | 'cerdo'
   | 'pescado_marisco'
   | 'lacteo'
   | 'huevo'
   | 'gluten'
-  | 'soya';
+  | 'soya'
+  | 'menestra'
+  | 'picante'
+  | 'citrico';
 
 export interface IngredientItem {
   id: string;
   name: string;
   aisle: AisleCategory;
-  /** Etiqueta comercial peruana por unidad comprable (ej. "kg", "atado", "bandeja 15u") */
+  /** Etiqueta comercial peruana por unidad comprable (ej. "kg", "atado", "bandeja 250g") */
   commercialUnitLabel: string;
   /** Gramos equivalentes a 1 unidad comercial */
   commercialUnitGrams: number;
@@ -61,15 +91,13 @@ export interface IngredientItem {
   priceSuperPen: number;
   allergens: Allergen[];
   originTags: IngredientOriginTag[];
-  /** Palabras clave para coincidencia rápida desde refri/texto */
+  /** Palabras clave para coincidencia desde despensa, texto libre o exclusiones */
   aliases: string[];
 }
 
 export interface RecipeIngredient {
   ingredientId: string;
-  /** Gramos netos comestibles para 1 porción */
   grams: number;
-  /** Medida casera peruana comprensible (ej. "1/2 taza", "1 filete mediano") */
   householdMeasure: string;
 }
 
@@ -87,7 +115,6 @@ export interface Recipe {
   dietTags: DietStyle[];
   processingLevel: ProcessingLevel;
   octogonos: string[];
-  /** Valores por 1 porción estándar (fuente referencial TPCA INS/CENAN) */
   kcal: number;
   proteinG: number;
   carbsG: number;
@@ -99,6 +126,8 @@ export interface Recipe {
   imageEmoji: string;
   accentColor: string;
   sourceUrl?: string;
+  videoUrl?: string;
+  blogUrl?: string;
 }
 
 export interface UserProfileInput {
@@ -109,7 +138,6 @@ export interface UserProfileInput {
   heightCm: number;
   activityLevel: ActivityLevel;
   goal: NutritionGoal;
-  /** Si el usuario ingresa meta manual, se respeta sobre TDEE calculado */
   customKcalTarget?: number;
 }
 
@@ -125,8 +153,7 @@ export interface MacroTargets {
 
 export interface HouseholdConfig {
   householdCode: string;
-  onboarded?: boolean;
-  primaryMotivation?: 'ahorrar' | 'bajar_peso' | 'ganar_musculo' | 'organizar_familia';
+  onboardingCompleted: boolean;
   profile: UserProfileInput;
   targets: MacroTargets;
   weeklyBudgetPen: number;
@@ -134,25 +161,33 @@ export interface HouseholdConfig {
   adults: number;
   children: number;
   dietStyle: DietStyle;
+  /** Tiempos de comida que el usuario eligió planificar (desayuno, media_manana, almuerzo, snack, cena) */
+  activeMealSlots: MealSlotType[];
+  /** Alergias, intolerancias o restricciones médicas que NO debe comer */
   allergies: Allergen[];
-  excludedIngredients: string[];
+  /** Alimentos que no le gustan o prefiere evitar (nombres, IDs o palabras clave) */
+  dislikedIngredients: string[];
+  /** Restricciones personalizadas adicionales escritas por el usuario */
+  forbiddenFoodsCustom: string[];
   appliances: Appliance[];
   mealPrepMode: boolean;
 }
 
 export interface PlannedMeal {
   id: string;
-  dayIndex: number; // 0 = Lunes .. 6 = Domingo
+  dayIndex: number;
   dayLabel: string;
   slotType: MealSlotType;
   recipeId: string;
   recipeName: string;
   imageEmoji: string;
   accentColor: string;
-  servingsMultiplier: number; // ej. 1.0 o 1.25 para ajustar calorías
-  householdServings: number; // ej. adultos + 0.6 * niños
+  servingsMultiplier: number;
+  householdServings: number;
   isPrepLeftover: boolean;
   eaten: boolean;
+  /** Identificador estable del registro en daily_food_logs asociado a esta comida planificada */
+  eatenLogId?: string;
   kcalPerPerson: number;
   proteinG: number;
   carbsG: number;
@@ -192,7 +227,6 @@ export interface GroceryLineItem {
   totalGramsNeeded: number;
   pantryGramsCovered: number;
   gramsToBuy: number;
-  /** Cantidad normalizada a unidades reales de compra en Perú (ej. "1.5 kg", "2 atados") */
   displayQuantity: string;
   unitsToBuy: number;
   estimatedCostPen: number;

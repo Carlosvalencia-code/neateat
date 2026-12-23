@@ -1,3 +1,4 @@
+import { BRAND_CONFIG } from './brand.ts';
 import { getChannelPriceFactor } from './calculator.ts';
 import { INGREDIENT_BY_ID, RECIPE_BY_ID } from './catalog.ts';
 import type {
@@ -9,16 +10,12 @@ import type {
   WeeklyPlan,
 } from './types.ts';
 
-/**
- * Normaliza gramos netos a unidades reales de compra en Perú (mercado o supermercado).
- * Resuelve el error reportado en reseñas de NeatEat ("7.94 oz de pollo" o "25 paquetes").
- */
 export function normalizePurchaseQuantity(
   gramsToBuy: number,
   ingredient: IngredientItem
 ): { unitsToBuy: number; displayQuantity: string } {
   if (gramsToBuy <= 0) {
-    return { unitsToBuy: 0, displayQuantity: 'En despensa (0)' };
+    return { unitsToBuy: 0, displayQuantity: 'En casa (0)' };
   }
 
   const rawUnits = gramsToBuy / ingredient.commercialUnitGrams;
@@ -37,22 +34,20 @@ export function normalizePurchaseQuantity(
     const eggsCount = Math.max(3, Math.ceil(gramsToBuy / 55));
     return {
       unitsToBuy: Number((eggsCount / 15).toFixed(2)),
-      displayQuantity: eggsCount >= 15 ? `${eggsCount} unid (${(eggsCount / 15).toFixed(1)} jaba)` : `${eggsCount} unid`,
+      displayQuantity:
+        eggsCount >= 15
+          ? `${eggsCount} unid (${(eggsCount / 15).toFixed(1)} jaba)`
+          : `${eggsCount} unid`,
     };
   }
 
   const integerUnits = Math.ceil(roundedUnits);
-  const unitLabel = ingredient.commercialUnitLabel;
   return {
     unitsToBuy: integerUnits,
-    displayQuantity: `${integerUnits} × ${unitLabel}`,
+    displayQuantity: `${integerUnits} × ${ingredient.commercialUnitLabel}`,
   };
 }
 
-/**
- * Consolida todos los ingredientes del plan semanal, descuenta lo disponible en la despensa,
- * compara Mercado vs. Supermercado y genera el texto listo para enviar por WhatsApp.
- */
 export function buildConsolidatedGroceryList(
   plan: WeeklyPlan,
   channel: ShoppingChannel,
@@ -90,7 +85,6 @@ export function buildConsolidatedGroceryList(
     const ingredient = INGREDIENT_BY_ID.get(ingredientId);
     if (!ingredient) continue;
 
-    // Si el ingrediente ya está marcado en la despensa/refri, cubre hasta 1 unidad comercial base
     const pantryGramsCovered = pantrySet.has(ingredientId)
       ? Math.min(totalGrams, ingredient.commercialUnitGrams)
       : 0;
@@ -161,8 +155,8 @@ export function formatGroceryListForWhatsApp(
   };
 
   const lines: string[] = [
-    `🛒 *Lista Semanal NeatEat Perú* (${channelNames[channel]})`,
-    `💰 Estimado: *S/ ${totalEstimatedPen.toFixed(2)}*`,
+    `🛒 *Lista Semanal ${BRAND_CONFIG.displayName}* (${channelNames[channel]})`,
+    `💰 Estimado referencial: *S/ ${totalEstimatedPen.toFixed(2)}*`,
     '',
   ];
 

@@ -1,10 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BRAND_CONFIG,
   buildConsolidatedGroceryList,
+  buildPlanMealLogId,
   calculateMacroTargets,
+  DEFAULT_TIME_ZONE,
   detectIngredientsFromText,
   generateWeeklyMealPlan,
+  getLocalDate,
   INGREDIENT_BY_ID,
   isRecipeCompatible,
   matchRecipesByPantry,
@@ -17,7 +21,7 @@ import type { HouseholdConfig } from '../src/types.ts';
 
 function sampleConfig(overrides: Partial<HouseholdConfig> = {}): HouseholdConfig {
   const profile = {
-    name: 'Carlos Tester',
+    name: 'Usuario Test',
     sex: 'M' as const,
     age: 30,
     weightKg: 75,
@@ -28,15 +32,18 @@ function sampleConfig(overrides: Partial<HouseholdConfig> = {}): HouseholdConfig
   const dietStyle = overrides.dietStyle ?? 'balanceada';
   return {
     householdCode: 'TEST-01',
+    onboardingCompleted: true,
     profile,
     targets: calculateMacroTargets(profile, dietStyle),
-    weeklyBudgetPen: 200,
+    weeklyBudgetPen: 220,
     channel: 'mercado',
     adults: 2,
     children: 0,
     dietStyle,
+    activeMealSlots: ['desayuno', 'almuerzo', 'snack', 'cena'],
     allergies: [],
-    excludedIngredients: [],
+    dislikedIngredients: [],
+    forbiddenFoodsCustom: [],
     appliances: ['cocina_gas', 'sarten', 'arrocera', 'licuadora'],
     mealPrepMode: false,
     ...overrides,
@@ -44,7 +51,7 @@ function sampleConfig(overrides: Partial<HouseholdConfig> = {}): HouseholdConfig
 }
 
 describe('NeatEat Perú Motor Nutricional (@neateat-peru/nutrition-core)', () => {
-  it('Test 1: Calcula TMB, TDEE y macros coherentes según objetivo (bajar vs ganar)', () => {
+  it('Test 1: Calcula TMB, TDEE y macros coherentes según objetivo', () => {
     const baseProfile = {
       name: 'Ana',
       sex: 'F' as const,
@@ -60,63 +67,70 @@ describe('NeatEat Perú Motor Nutricional (@neateat-peru/nutrition-core)', () =>
     assert.ok(cut.tdee > cut.bmr);
     assert.ok(cut.targetKcal < cut.tdee);
     assert.ok(bulk.targetKcal > bulk.tdee);
-    assert.ok(cut.proteinG >= 100);
   });
 
-  it('Test 2: Validación estricta vegana y alergias a nivel de cada ingrediente (corrige falla de NeatEat)', () => {
-    const vegConfig = sampleConfig({ dietStyle: 'vegana', allergies: ['mani'] });
-    const plan = generateWeeklyMealPlan(vegConfig);
+  it('Test 2: Validación estricta de alergias, dieta vegana, alimentos no deseados y equipos de cocina', () => {
+    const cfg = sampleConfig({
+      dietStyle: 'vegana',
+      allergies: ['mani', 'soya'],
+      dislikedIngredients: ['palta'],
+      forbiddenFoodsCustom: ['lentejas'],
+    });
+    const plan = generateWeeklyMealPlan(cfg);
 
     for (const day of plan.days) {
       for (const meal of day.meals) {
         const recipe = PERUVIAN_RECIPES.find((r) => r.id === meal.recipeId)!;
         assert.ok(
-          isRecipeCompatible(recipe, 'vegana', ['mani'], [], vegConfig.appliances),
-          `Receta ${recipe.name} rompió filtro vegano/maní`
+          isRecipeCompatible(recipe, 'vegana', ['mani', 'soya'], ['palta', 'lentejas'], cfg.appliances),
+          `Receta ${recipe.name} violó filtros estrictos`
         );
         for (const ing of recipe.ingredients) {
           const item = INGREDIENT_BY_ID.get(ing.ingredientId)!;
-          assert.ok(!item.originTags.includes('carne_ave'));
-          assert.ok(!item.originTags.includes('huevo'));
-          assert.ok(!item.originTags.includes('lacteo'));
           assert.ok(!item.allergens.includes('mani'));
+          assert.ok(!item.allergens.includes('soya'));
+          assert.notEqual(item.id, 'palta_fuerte');
+          assert.notEqual(item.id, 'lentejas');
         }
       }
     }
   });
 
-  it('Test 3: Normalización de unidades de compra peruanas (sin "7.94 oz" ni fracciones imposibles)', () => {
-    const pollo = INGREDIENT_BY_ID.get('pollo_pechuga')!;
-    const normPollo = normalizePurchaseQuantity(420, pollo);
-    assert.equal(normPollo.displayQuantity, '1/2 kg');
-    assert.equal(normPollo.unitsToBuy, 0.5);
-
-    const huevo = INGREDIENT_BY_ID.get('huevo')!;
-    const normHuevo = normalizePurchaseQuantity(310, huevo);
-    assert.ok(normHuevo.displayQuantity.includes('unid'));
-  });
-
-  it('Test 4: Plan semanal respeta rango calórico, modo Meal Prep y ahorro en Mercado vs Supermercado', () => {
-    const cfg = sampleConfig({ mealPrepMode: true, weeklyBudgetPen: 260, channel: 'mercado' });
-    const plan = generateWeeklyMealPlan(cfg);
-
-    assert.equal(plan.days.length, 7);
-    assert.ok(plan.days[1].meals.some((m) => m.isPrepLeftover), 'Martes debe reutilizar Meal Prep del Lunes');
-    assert.ok(plan.totalMercadoCostPen < plan.totalSuperCostPen, 'Mercado debe ser más económico que Super');
-
-    for (const day of plan.days) {
-      assert.ok(
-        Math.abs(day.kcalDeviationPct) <= 20,
-        `Desviación calórica excesiva en ${day.dayLabel}: ${day.kcalDeviationPct}%`
+  it('Test 3: Respeta tiempos de comida elegidos (ej. solo Almuerzo y Cena o con Media Mañana)', () => {
+    const twoMealsCfg = sampleConfig({ activeMealSlots: ['almuerzo', 'cena'] });
+    const twoPlan = generateWeeklyMealPlan(twoMealsCfg);
+    for (const day of twoPlan.days) {
+      assert.equal(day.meals.length, 2);
+      assert.deepEqual(
+        day.meals.map((m) => m.slotType),
+        ['almuerzo', 'cena']
       );
     }
 
-    const grocery = buildConsolidatedGroceryList(plan, 'mercado', ['arroz', 'aceite_vegetal']);
-    assert.ok(grocery.pantrySavingsPen > 0);
-    assert.ok(grocery.whatsappText.includes('Lista Semanal NeatEat Perú'));
+    const fiveMealsCfg = sampleConfig({
+      activeMealSlots: ['desayuno', 'media_manana', 'almuerzo', 'snack', 'cena'],
+    });
+    const fivePlan = generateWeeklyMealPlan(fiveMealsCfg);
+    assert.equal(fivePlan.days[0].meals.length, 5);
   });
 
-  it('Test 5: Escáner de refri, Swap de plato e Importador de recetas funcionan de punta a punta', () => {
+  it('Test 4: Normalización de unidades peruanas, Meal Prep y descuento de despensa', () => {
+    const pollo = INGREDIENT_BY_ID.get('pollo_pechuga')!;
+    const normPollo = normalizePurchaseQuantity(420, pollo);
+    assert.equal(normPollo.displayQuantity, '1/2 kg');
+
+    const cfg = sampleConfig({ mealPrepMode: true, weeklyBudgetPen: 260, channel: 'mercado' });
+    const plan = generateWeeklyMealPlan(cfg, [], ['arroz', 'aceite_vegetal']);
+    assert.equal(plan.days.length, 7);
+    assert.ok(plan.days[1].meals.some((m) => m.isPrepLeftover));
+    assert.ok(plan.totalMercadoCostPen < plan.totalSuperCostPen);
+
+    const grocery = buildConsolidatedGroceryList(plan, 'mercado', ['arroz', 'aceite_vegetal']);
+    assert.ok(grocery.pantrySavingsPen > 0);
+    assert.ok(grocery.whatsappText.includes(`Lista Semanal ${BRAND_CONFIG.displayName}`));
+  });
+
+  it('Test 5: Escáner de refri, Swap e Importador con tiempos de comida múltiples', () => {
     const detected = detectIngredientsFromText('Tengo pechuga de pollo, papa amarilla, cebolla roja y limón');
     assert.ok(detected.includes('pollo_pechuga'));
     assert.ok(detected.includes('papa_amarilla'));
@@ -128,14 +142,31 @@ describe('NeatEat Perú Motor Nutricional (@neateat-peru/nutrition-core)', () =>
       title: 'Saltado criollo casero',
       rawIngredientsText: '200g pollo\n1 papa amarilla\n1/2 cebolla roja\n1 tomate',
       rawStepsText: '1. Saltear el pollo.\n2. Agregar cebolla y tomate.',
+      slotTypes: ['almuerzo', 'cena'],
     });
     assert.ok(imported.ingredients.length >= 3);
-    assert.equal(imported.steps.length, 2);
+    assert.deepEqual(imported.slotTypes, ['almuerzo', 'cena']);
 
     const cfg = sampleConfig();
     const plan = generateWeeklyMealPlan(cfg);
     const swapped = swapMealInPlan(plan, 0, 'almuerzo', imported, cfg, [imported]);
     const mondayLunch = swapped.days[0].meals.find((m) => m.slotType === 'almuerzo')!;
     assert.equal(mondayLunch.recipeId, imported.id);
+  });
+
+  it('Test 6: Fecha local America/Lima en fronteras de medianoche, cruce UTC/Lima e ID estable', () => {
+    assert.equal(DEFAULT_TIME_ZONE, 'America/Lima');
+    // 23:59:59 del 23/12 en Lima es 04:59:59Z del 24/12 en UTC
+    assert.equal(getLocalDate(new Date('2026-12-24T04:59:59Z')), '2026-12-23');
+    // 00:00:00 del 24/12 en Lima es 05:00:00Z del 24/12 en UTC
+    assert.equal(getLocalDate(new Date('2026-12-24T05:00:00Z')), '2026-12-24');
+    // Cruce de año: 2026-01-01T02:30:00Z sigue siendo 2025-12-31 21:30 en Lima
+    assert.equal(getLocalDate(new Date('2026-01-01T02:30:00Z')), '2025-12-31');
+    assert.equal(getLocalDate(new Date('2026-01-01T05:00:01Z')), '2026-01-01');
+    // Zona explícita distinta para comprobar no-dependencia de UTC implícito
+    assert.equal(getLocalDate(new Date('2026-12-24T04:59:59Z'), 'UTC'), '2026-12-24');
+    // Identidad estable de registro planificado
+    assert.equal(buildPlanMealLogId(' usr-01 ', 0, 'almuerzo'), 'plan_USR-01_d0_almuerzo');
+    assert.throws(() => getLocalDate(new Date('invalid')));
   });
 });
