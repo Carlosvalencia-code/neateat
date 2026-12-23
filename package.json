@@ -1,28 +1,25 @@
 {
-  "name": "neateat-peru-mvp",
+  "name": "meal-planner-pe",
   "version": "0.1.0",
-  "description": "Planificador semanal de comidas y nutrición en Soles (S/) para el contexto peruano (TPCA INS/CENAN)",
+  "description": "MVP piloto de planificación semanal de comidas, despensa y lista de compras en soles para hogares peruanos",
   "private": true,
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "workspaces": [
     "packages/*",
     "apps/*"
   ],
   "scripts": {
-    "start": "node --experimental-strip-types apps/neateat-peru/src/server.ts",
-    "dev": "node --experimental-strip-types apps/neateat-peru/src/server.ts",
-    "test": "node --test --experimental-strip-types packages/nutrition-core/tests/nutrition.test.ts apps/neateat-peru/tests/webapp.test.ts"
+    "test": "node --test --experimental-strip-types packages/nutrition-core/tests/nutrition.test.ts apps/neateat-peru/tests/webapp.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "node scripts/lint-and-secrets.mjs",
+    "build": "node --experimental-strip-types scripts/build-check.mjs",
+    "start": "node --experimental-strip-types apps/neateat-peru/src/server.ts"
   },
-  "keywords": [
-    "nutrition",
-    "meal-planner",
-    "peru",
-    "tpca",
-    "ins-cenan",
-    "budget",
-    "webapp",
-    "vercel",
-    "sqlite"
-  ],
-  "author": "Carlos Valencia",
-  "license": "MIT"
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^7.1.2"
+  }
 }

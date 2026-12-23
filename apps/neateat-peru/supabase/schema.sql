@@ -1,0 +1,45 @@
+-- NeatEat Perú MVP - Supabase PostgreSQL Schema
+-- Ejecutar en Supabase SQL Editor o vía migración MCP
+
+create table if not exists public.households (
+  household_code text primary key,
+  config_json jsonb not null,
+  plan_json jsonb not null,
+  pantry_json jsonb not null default '[]'::jsonb,
+  checked_grocery_json jsonb not null default '[]'::jsonb,
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.custom_recipes (
+  id text primary key,
+  household_code text not null references public.households(household_code) on delete cascade,
+  recipe_json jsonb not null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_custom_recipes_household_created
+  on public.custom_recipes (household_code, created_at desc);
+
+create table if not exists public.daily_food_logs (
+  id text primary key,
+  household_code text not null references public.households(household_code) on delete cascade,
+  date_iso text not null,
+  slot_type text not null,
+  food_name text not null,
+  grams double precision not null,
+  kcal double precision not null,
+  protein_g double precision not null,
+  carbs_g double precision not null,
+  fat_g double precision not null,
+  source text not null
+);
+
+create index if not exists idx_daily_food_logs_household_date
+  on public.daily_food_logs (household_code, date_iso);
+
+-- Seguridad: habilitar RLS en todas las tablas.
+-- El backend de Vercel usa SUPABASE_SERVICE_ROLE_KEY (que omite RLS de forma segura en servidor),
+-- bloqueando acceso directo no autorizado desde el cliente con anon key.
+alter table public.households enable row level security;
+alter table public.custom_recipes enable row level security;
+alter table public.daily_food_logs enable row level security;

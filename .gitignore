@@ -1,12 +1,21 @@
+# Dependencies & build artifacts
 node_modules/
 dist/
-.vercel/
-.env
-.env.local
-.env.*.local
-*.log
-*.sqlite
-*.sqlite-wal
-*.sqlite-shm
-apps/neateat-peru/data/
 .DS_Store
+
+# Environment & secrets (keep .env.example allowed)
+.env*
+!.env.example
+
+# Vercel local state
+.vercel/
+
+# Local SQLite databases & runtime data
+*.sqlite
+*.sqlite-*
+apps/neateat-peru/data/
+
+# Logs & test coverage
+logs/
+*.log
+coverage/

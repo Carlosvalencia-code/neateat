@@ -1,7 +1,9 @@
 {
   "name": "@neateat-peru/web",
-  "version": "0.1.0",
-  "description": "NeatEat Perú MVP WebApp — Planificador semanal por presupuesto en Soles, Lista de Compras y Diario TPCA",
+  "version": "0.2.0",
+  "description": "Aplicación web mobile-first para planificación semanal de comidas, despensa y compras en soles (piloto)",
+  "private": true,
+  "license": "UNLICENSED",
   "main": "src/server.ts",
   "type": "module",
   "scripts": {
@@ -10,7 +12,5 @@
   },
   "dependencies": {
     "@neateat-peru/nutrition-core": "*"
-  },
-  "author": "NeatEat Perú MVP",
-  "license": "AGPL-3.0-only"
+  }
 }

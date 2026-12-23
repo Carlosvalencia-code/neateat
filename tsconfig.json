@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    "isolatedModules": true
+  },
+  "include": [
+    "api/**/*.ts",
+    "apps/neateat-peru/src/**/*.ts",
+    "apps/neateat-peru/tests/**/*.ts",
+    "packages/nutrition-core/src/**/*.ts",
+    "packages/nutrition-core/tests/**/*.ts"
+  ]
+}
