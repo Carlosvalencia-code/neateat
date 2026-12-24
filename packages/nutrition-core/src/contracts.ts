@@ -998,3 +998,62 @@ export function validateDiaryDeleteRequest(
     logId: readSafeId(body.logId, 'logId'),
   };
 }
+
+export interface ValidatedResetHouseholdRequest {
+  householdCode: string;
+  confirmReset: true;
+}
+
+const RESET_ALLOWED_KEYS = new Set(['householdCode', 'confirmReset']);
+
+export function validateResetHouseholdRequest(
+  raw: unknown,
+  fallbackQueryHousehold: string
+): ValidatedResetHouseholdRequest {
+  const body = ensurePlainBody(raw);
+  rejectUnknownOrDerivedKeys(body, RESET_ALLOWED_KEYS);
+  const confirmReset = readBoolean(body.confirmReset, 'confirmReset', false);
+  if (confirmReset !== true) {
+    throw new ValidationError(
+      'Debes confirmar explícitamente el reinicio del hogar (confirmReset: true)',
+      'RESET_CONFIRMATION_REQUIRED',
+      400,
+      'confirmReset'
+    );
+  }
+  return {
+    householdCode: resolveHouseholdCode(body, fallbackQueryHousehold),
+    confirmReset: true,
+  };
+}
+
+export interface ValidatedCreateSessionRequest {
+  householdCode?: string;
+}
+
+const SESSION_ALLOWED_KEYS = new Set(['householdCode']);
+
+export function validateCreateSessionRequest(raw: unknown): ValidatedCreateSessionRequest {
+  const body = ensurePlainBody(raw);
+  rejectUnknownOrDerivedKeys(body, SESSION_ALLOWED_KEYS);
+  if (body.householdCode !== undefined && body.householdCode !== null && body.householdCode !== '') {
+    return { householdCode: parseHouseholdCode(body.householdCode) };
+  }
+  return {};
+}
+
+export interface ValidatedAcceptInviteRequest {
+  token: string;
+}
+
+const ACCEPT_INVITE_ALLOWED_KEYS = new Set(['token']);
+
+export function validateAcceptInviteRequest(raw: unknown): ValidatedAcceptInviteRequest {
+  const body = ensurePlainBody(raw);
+  rejectUnknownOrDerivedKeys(body, ACCEPT_INVITE_ALLOWED_KEYS);
+  const token = readString(body.token, 'token', { required: true, minLen: 20, maxLen: 128 });
+  if (!/^[A-Za-z0-9_-]{20,128}$/.test(token)) {
+    throw new ValidationError('Token de invitación inválido', 'INVALID_INVITE_TOKEN', 400, 'token');
+  }
+  return { token };
+}

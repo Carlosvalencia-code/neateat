@@ -43,3 +43,33 @@ create index if not exists idx_daily_food_logs_household_date
 alter table public.households enable row level security;
 alter table public.custom_recipes enable row level security;
 alter table public.daily_food_logs enable row level security;
+
+-- TASK-005: Tablas aditivas y reversibles para ownership e invitaciones por hogar.
+-- No aplicar automáticamente en Supabase remoto sin revisión explícita.
+-- Rollback seguro: drop table if exists public.household_invites; drop table if exists public.household_members;
+create table if not exists public.household_members (
+  household_code text not null references public.households(household_code) on delete cascade,
+  actor_id text not null,
+  role text not null check (role in ('owner', 'member')),
+  created_at timestamptz not null default now(),
+  primary key (household_code, actor_id)
+);
+
+create index if not exists idx_household_members_actor
+  on public.household_members (actor_id);
+
+create table if not exists public.household_invites (
+  token_hash text primary key,
+  household_code text not null references public.households(household_code) on delete cascade,
+  created_by_actor_id text not null,
+  expires_at timestamptz not null,
+  used_at timestamptz,
+  revoked_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_household_invites_household
+  on public.household_invites (household_code, expires_at);
+
+alter table public.household_members enable row level security;
+alter table public.household_invites enable row level security;

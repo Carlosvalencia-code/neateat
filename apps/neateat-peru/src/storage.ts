@@ -13,6 +13,9 @@ import {
   type DailyFoodLogEntry,
   type GrocerySummary,
   type HouseholdConfig,
+  type HouseholdInviteRecord,
+  type HouseholdMembership,
+  type HouseholdRole,
   type MealSlotType,
   type Recipe,
   type WeeklyPlan,
@@ -55,6 +58,13 @@ export interface INeatEatStore {
   addCustomRecipe(rawCode: string, recipe: Recipe): Promise<HouseholdState>;
   addFoodLog(rawCode: string, entry: Omit<DailyFoodLogEntry, 'id'>): Promise<HouseholdState>;
   deleteFoodLog(rawCode: string, logId: string): Promise<HouseholdState>;
+  getHouseholdMembership(rawCode: string, actorId: string): Promise<HouseholdMembership | null>;
+  ensureHouseholdWithOwner(rawCode: string, ownerActorId: string): Promise<HouseholdMembership>;
+  addHouseholdMember(rawCode: string, actorId: string, role: HouseholdRole): Promise<HouseholdMembership>;
+  listHouseholdsForActor(actorId: string): Promise<HouseholdMembership[]>;
+  createInviteRecord(invite: HouseholdInviteRecord): Promise<void>;
+  consumeInviteAtomically(tokenHash: string, actorId: string, nowIso: string): Promise<HouseholdMembership | null>;
+  revokeInvite(tokenHash: string, householdCode: string, nowIso: string): Promise<void>;
 }
 
 /**
@@ -176,6 +186,24 @@ export class NeatEatPeruStore implements INeatEatStore {
         carbs_g REAL NOT NULL,
         fat_g REAL NOT NULL,
         source TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS household_members (
+        household_code TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (household_code, actor_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS household_invites (
+        token_hash TEXT PRIMARY KEY,
+        household_code TEXT NOT NULL,
+        created_by_actor_id TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL
       );
     `);
   }
@@ -526,6 +554,142 @@ export class NeatEatPeruStore implements INeatEatStore {
       .prepare('DELETE FROM daily_food_logs WHERE id = ? AND household_code = ?')
       .run(logId, current.config.householdCode);
     return this.getHouseholdState(current.config.householdCode);
+  }
+
+  public async getHouseholdMembership(rawCode: string, actorId: string): Promise<HouseholdMembership | null> {
+    const code = normalizeCode(rawCode);
+    const row = this.db
+      .prepare(
+        'SELECT household_code, actor_id, role, created_at FROM household_members WHERE household_code = ? AND actor_id = ?'
+      )
+      .get(code, actorId) as
+      | { household_code: string; actor_id: string; role: HouseholdRole; created_at: string }
+      | undefined;
+    if (!row) return null;
+    return {
+      householdCode: row.household_code,
+      actorId: row.actor_id,
+      role: row.role,
+      createdAt: row.created_at,
+    };
+  }
+
+  public async ensureHouseholdWithOwner(
+    rawCode: string,
+    ownerActorId: string
+  ): Promise<HouseholdMembership> {
+    const code = normalizeCode(rawCode);
+    await this.ensureHousehold(code);
+    const existingAny = this.db
+      .prepare('SELECT household_code, actor_id, role, created_at FROM household_members WHERE household_code = ? LIMIT 1')
+      .get(code) as
+      | { household_code: string; actor_id: string; role: HouseholdRole; created_at: string }
+      | undefined;
+    if (existingAny) {
+      const mine = await this.getHouseholdMembership(code, ownerActorId);
+      if (mine) return mine;
+      throw new Error('HOUSEHOLD_ALREADY_OWNED');
+    }
+    return this.addHouseholdMember(code, ownerActorId, 'owner');
+  }
+
+  public async addHouseholdMember(
+    rawCode: string,
+    actorId: string,
+    role: HouseholdRole
+  ): Promise<HouseholdMembership> {
+    const code = normalizeCode(rawCode);
+    const createdAt = this.now().toISOString();
+    this.db
+      .prepare(
+        'INSERT OR IGNORE INTO household_members (household_code, actor_id, role, created_at) VALUES (?, ?, ?, ?)'
+      )
+      .run(code, actorId, role, createdAt);
+    const membership = await this.getHouseholdMembership(code, actorId);
+    if (!membership) {
+      throw new Error('MEMBERSHIP_CREATE_FAILED');
+    }
+    return membership;
+  }
+
+  public async listHouseholdsForActor(actorId: string): Promise<HouseholdMembership[]> {
+    const rows = this.db
+      .prepare(
+        'SELECT household_code, actor_id, role, created_at FROM household_members WHERE actor_id = ? ORDER BY created_at ASC'
+      )
+      .all(actorId) as Array<{
+      household_code: string;
+      actor_id: string;
+      role: HouseholdRole;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      householdCode: r.household_code,
+      actorId: r.actor_id,
+      role: r.role,
+      createdAt: r.created_at,
+    }));
+  }
+
+  public async createInviteRecord(invite: HouseholdInviteRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO household_invites
+        (token_hash, household_code, created_by_actor_id, expires_at, used_at, revoked_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        invite.tokenHash,
+        normalizeCode(invite.householdCode),
+        invite.createdByActorId,
+        invite.expiresAt,
+        invite.usedAt,
+        invite.revokedAt,
+        invite.createdAt
+      );
+  }
+
+  public async consumeInviteAtomically(
+    tokenHash: string,
+    actorId: string,
+    nowIso: string
+  ): Promise<HouseholdMembership | null> {
+    const row = this.db
+      .prepare(
+        `SELECT token_hash, household_code, expires_at, used_at, revoked_at
+         FROM household_invites WHERE token_hash = ?`
+      )
+      .get(tokenHash) as
+      | {
+          token_hash: string;
+          household_code: string;
+          expires_at: string;
+          used_at: string | null;
+          revoked_at: string | null;
+        }
+      | undefined;
+
+    if (!row || row.used_at !== null || row.revoked_at !== null) return null;
+    if (Date.parse(row.expires_at) <= Date.parse(nowIso)) return null;
+
+    const updated = this.db
+      .prepare(
+        `UPDATE household_invites SET used_at = ?
+         WHERE token_hash = ? AND used_at IS NULL AND revoked_at IS NULL`
+      )
+      .run(nowIso, tokenHash) as { changes?: number };
+
+    if (!updated || Number(updated.changes) !== 1) return null;
+
+    return this.addHouseholdMember(row.household_code, actorId, 'member');
+  }
+
+  public async revokeInvite(tokenHash: string, householdCode: string, nowIso: string): Promise<void> {
+    this.db
+      .prepare(
+        'UPDATE household_invites SET revoked_at = ? WHERE token_hash = ? AND household_code = ?'
+      )
+      .run(nowIso, tokenHash, normalizeCode(householdCode));
   }
 }
 
@@ -930,5 +1094,122 @@ export class SupabaseStore implements INeatEatStore {
       { method: 'DELETE' }
     );
     return this.getHouseholdState(current.config.householdCode);
+  }
+
+  public async getHouseholdMembership(rawCode: string, actorId: string): Promise<HouseholdMembership | null> {
+    const code = normalizeCode(rawCode);
+    const rows = await this.rest<
+      Array<{ household_code: string; actor_id: string; role: HouseholdRole; created_at: string }>
+    >(
+      `household_members?household_code=eq.${encodeURIComponent(code)}&actor_id=eq.${encodeURIComponent(actorId)}&select=household_code,actor_id,role,created_at&limit=1`
+    );
+    const row = rows?.[0];
+    if (!row) return null;
+    return {
+      householdCode: row.household_code,
+      actorId: row.actor_id,
+      role: row.role,
+      createdAt: row.created_at,
+    };
+  }
+
+  public async ensureHouseholdWithOwner(
+    rawCode: string,
+    ownerActorId: string
+  ): Promise<HouseholdMembership> {
+    const code = normalizeCode(rawCode);
+    await this.ensureHousehold(code);
+    const existing = await this.rest<
+      Array<{ household_code: string; actor_id: string; role: HouseholdRole; created_at: string }>
+    >(`household_members?household_code=eq.${encodeURIComponent(code)}&select=household_code,actor_id,role,created_at&limit=1`);
+    if (existing && existing.length > 0) {
+      const mine = await this.getHouseholdMembership(code, ownerActorId);
+      if (mine) return mine;
+      throw new Error('HOUSEHOLD_ALREADY_OWNED');
+    }
+    return this.addHouseholdMember(code, ownerActorId, 'owner');
+  }
+
+  public async addHouseholdMember(
+    rawCode: string,
+    actorId: string,
+    role: HouseholdRole
+  ): Promise<HouseholdMembership> {
+    const code = normalizeCode(rawCode);
+    const createdAt = this.now().toISOString();
+    await this.rest('household_members?on_conflict=household_code,actor_id', {
+      method: 'POST',
+      prefer: 'resolution=ignore-duplicates,return=minimal',
+      body: {
+        household_code: code,
+        actor_id: actorId,
+        role,
+        created_at: createdAt,
+      },
+    });
+    const membership = await this.getHouseholdMembership(code, actorId);
+    if (!membership) {
+      throw new Error('MEMBERSHIP_CREATE_FAILED');
+    }
+    return membership;
+  }
+
+  public async listHouseholdsForActor(actorId: string): Promise<HouseholdMembership[]> {
+    const rows = await this.rest<
+      Array<{ household_code: string; actor_id: string; role: HouseholdRole; created_at: string }>
+    >(
+      `household_members?actor_id=eq.${encodeURIComponent(actorId)}&select=household_code,actor_id,role,created_at&order=created_at.asc`
+    );
+    return (rows ?? []).map((r) => ({
+      householdCode: r.household_code,
+      actorId: r.actor_id,
+      role: r.role,
+      createdAt: r.created_at,
+    }));
+  }
+
+  public async createInviteRecord(invite: HouseholdInviteRecord): Promise<void> {
+    await this.rest('household_invites', {
+      method: 'POST',
+      prefer: 'return=minimal',
+      body: {
+        token_hash: invite.tokenHash,
+        household_code: normalizeCode(invite.householdCode),
+        created_by_actor_id: invite.createdByActorId,
+        expires_at: invite.expiresAt,
+        used_at: invite.usedAt,
+        revoked_at: invite.revokedAt,
+        created_at: invite.createdAt,
+      },
+    });
+  }
+
+  public async consumeInviteAtomically(
+    tokenHash: string,
+    actorId: string,
+    nowIso: string
+  ): Promise<HouseholdMembership | null> {
+    const updated = await this.rest<Array<{ household_code: string; expires_at: string }>>(
+      `household_invites?token_hash=eq.${encodeURIComponent(tokenHash)}&used_at=is.null&revoked_at=is.null&expires_at=gt.${encodeURIComponent(nowIso)}`,
+      {
+        method: 'PATCH',
+        prefer: 'return=representation',
+        body: { used_at: nowIso },
+      }
+    );
+    const row = updated?.[0];
+    if (!row) return null;
+    return this.addHouseholdMember(row.household_code, actorId, 'member');
+  }
+
+  public async revokeInvite(tokenHash: string, householdCode: string, nowIso: string): Promise<void> {
+    await this.rest(
+      `household_invites?token_hash=eq.${encodeURIComponent(tokenHash)}&household_code=eq.${encodeURIComponent(normalizeCode(householdCode))}`,
+      {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        body: { revoked_at: nowIso },
+      }
+    );
   }
 }
