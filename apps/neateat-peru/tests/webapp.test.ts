@@ -3,22 +3,72 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createNeatEatAppServer, handleNeatEatRequest } from '../src/server.ts';
+import { createNeatEatAppServer, handleNeatEatRequest, type ServerRuntimeOptions } from '../src/server.ts';
 import { NeatEatPeruStore } from '../src/storage.ts';
-import { HTTP_LIMITS } from '../../../packages/nutrition-core/src/index.ts';
+import {
+  authorizeHouseholdAction,
+  createSessionActor,
+  encodeSessionCookieValue,
+  hashInviteToken,
+  HTTP_LIMITS,
+  isInviteUsable,
+  verifySessionCookieValue,
+} from '../../../packages/nutrition-core/src/index.ts';
+
+const TEST_SESSION_SECRET = 'test-only-hmac-secret-at-least-32-characters-long';
+
+interface TestSession {
+  cookie: string;
+  csrfToken: string;
+  actorId: string;
+  householdCode: string;
+  role: string;
+}
+
+async function createTestSession(baseUrl: string, householdCode?: string): Promise<TestSession> {
+  const res = await fetch(`${baseUrl}/api/auth/session`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(householdCode ? { householdCode } : {}),
+  });
+  assert.equal(res.status, 200);
+  const setCookie = res.headers.get('set-cookie') || '';
+  const cookie = setCookie.split(';')[0];
+  assert.ok(cookie.startsWith('kp_session='));
+  const json = (await res.json()) as {
+    actorId: string;
+    csrfToken: string;
+    householdCode: string;
+    role: string;
+  };
+  return { cookie, ...json };
+}
+
+function authHeaders(session: TestSession, extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    Cookie: session.cookie,
+    'X-CSRF-Token': session.csrfToken,
+    'Content-Type': 'application/json',
+    ...extra,
+  };
+}
 
 async function invokeHandlerWithPreParsedBody(
   method: string,
   url: string,
   body: unknown,
   headers: Record<string, string> = { host: 'localhost', 'content-type': 'application/json' },
-  store?: NeatEatPeruStore
-): Promise<{ statusCode: number; json: Record<string, unknown> }> {
+  store?: NeatEatPeruStore,
+  options: ServerRuntimeOptions = { sessionSecret: TEST_SESSION_SECRET, secureCookies: false }
+): Promise<{ statusCode: number; json: Record<string, unknown>; setCookie?: string }> {
   const req = Object.assign(new EventEmitter(), { method, url, headers, body }) as unknown as IncomingMessage;
   let statusCode = 0;
   let rawBody = '';
+  let setCookie: string | undefined;
   const res = {
-    setHeader() {},
+    setHeader(name: string, val: string) {
+      if (name.toLowerCase() === 'set-cookie') setCookie = val;
+    },
     writeHead(code: number) {
       statusCode = code;
     },
@@ -27,14 +77,18 @@ async function invokeHandlerWithPreParsedBody(
     },
   } as unknown as ServerResponse;
 
-  await handleNeatEatRequest(req, res, store);
-  return { statusCode, json: JSON.parse(rawBody) as Record<string, unknown> };
+  await handleNeatEatRequest(req, res, store, options);
+  return { statusCode, json: JSON.parse(rawBody) as Record<string, unknown>, setCookie };
 }
 
-describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
+describe('KuskaPlan Piloto WebApp API + Auth + SQLite (@neateat-peru/web)', () => {
   const testStore = new NeatEatPeruStore(':memory:');
-  const server = createNeatEatAppServer(testStore);
+  const server = createNeatEatAppServer(testStore, {
+    sessionSecret: TEST_SESSION_SECRET,
+    secureCookies: false,
+  });
   let baseUrl = '';
+  let primarySession: TestSession;
 
   before(async () => {
     await new Promise<void>((resolve) => {
@@ -44,14 +98,17 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
         resolve();
       });
     });
+    primarySession = await createTestSession(baseUrl, 'USR-NUEVO1');
   });
 
   after(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it('Test 1: Usuario nuevo inicia sin datos falsos predeterminados (onboardingCompleted=false)', async () => {
-    const bootRes = await fetch(`${baseUrl}/api/bootstrap?household=USR-NUEVO1`);
+  it('Test 1: Usuario nuevo autenticado inicia sin datos falsos predeterminados (onboardingCompleted=false)', async () => {
+    const bootRes = await fetch(`${baseUrl}/api/bootstrap?household=USR-NUEVO1`, {
+      headers: { Cookie: primarySession.cookie },
+    });
     assert.equal(bootRes.status, 200);
     const bootJson = (await bootRes.json()) as {
       state: {
@@ -67,7 +124,7 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
   it('Test 2: Onboarding completo con alergias, gustos, equipos, despensa previa y tiempos de comida', async () => {
     const onbRes = await fetch(`${baseUrl}/api/onboarding`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(primarySession),
       body: JSON.stringify({
         householdCode: 'USR-NUEVO1',
         weeklyBudgetPen: 210,
@@ -122,7 +179,7 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
 
     const impRes = await fetch(`${baseUrl}/api/recipes/import`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(primarySession),
       body: JSON.stringify({
         householdCode: 'USR-NUEVO1',
         title: 'Saltado de vainitas fitness',
@@ -142,15 +199,17 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
   });
 
   it('Test 4: Rechaza householdCode inválido, perfil fuera de rango, enums inválidos y campos derivados', async () => {
-    const badQuery = await fetch(`${baseUrl}/api/bootstrap?household=a$`);
+    const badQuery = await fetch(`${baseUrl}/api/bootstrap?household=a$`, {
+      headers: { Cookie: primarySession.cookie },
+    });
     assert.equal(badQuery.status, 400);
     assert.equal(((await badQuery.json()) as { code: string }).code, 'INVALID_HOUSEHOLD');
 
     const badAge = await fetch(`${baseUrl}/api/onboarding`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(primarySession),
       body: JSON.stringify({
-        householdCode: 'USR-VAL01',
+        householdCode: 'USR-NUEVO1',
         profile: {
           name: 'Test',
           sex: 'M',
@@ -167,9 +226,9 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
 
     const badEnum = await fetch(`${baseUrl}/api/onboarding`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(primarySession),
       body: JSON.stringify({
-        householdCode: 'USR-VAL01',
+        householdCode: 'USR-NUEVO1',
         dietStyle: 'dieta_inventada',
         profile: {
           name: 'Test',
@@ -187,9 +246,9 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
 
     const derivedInjection = await fetch(`${baseUrl}/api/onboarding`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(primarySession),
       body: JSON.stringify({
-        householdCode: 'USR-VAL01',
+        householdCode: 'USR-NUEVO1',
         targets: { targetKcal: 9999 },
         clientState: { fake: true },
         profile: {
@@ -207,31 +266,39 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
     assert.equal(((await derivedInjection.json()) as { code: string }).code, 'DERIVED_FIELD_NOT_ALLOWED');
   });
 
-  it('Test 5: Valida swap, toggle-eaten, grocery, despensa y diario (positivos, 4xx y 404)', async () => {
+  it('Test 5: Valida swap, toggle-eaten, grocery, despensa, reset y diario (positivos, 4xx y 404)', async () => {
     const okRegen = await fetch(`${baseUrl}/api/plan/regenerate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(primarySession),
       body: JSON.stringify({ householdCode: 'USR-NUEVO1' }),
     });
     assert.equal(okRegen.status, 200);
 
     const badReset = await fetch(`${baseUrl}/api/profile/reset`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(primarySession),
       body: JSON.stringify({ householdCode: 'USR-NUEVO1', extra: true }),
     });
     assert.equal(badReset.status, 400);
 
+    const resetNoConfirm = await fetch(`${baseUrl}/api/profile/reset`, {
+      method: 'POST',
+      headers: authHeaders(primarySession),
+      body: JSON.stringify({ householdCode: 'USR-NUEVO1' }),
+    });
+    assert.equal(resetNoConfirm.status, 400);
+    assert.equal(((await resetNoConfirm.json()) as { code: string }).code, 'RESET_CONFIRMATION_REQUIRED');
+
     const badDay = await fetch(`${baseUrl}/api/plan/toggle-eaten`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(primarySession),
       body: JSON.stringify({ householdCode: 'USR-NUEVO1', dayIndex: 9, slotType: 'almuerzo' }),
     });
     assert.equal(badDay.status, 400);
 
     const missingRecipe = await fetch(`${baseUrl}/api/plan/swap`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(primarySession),
       body: JSON.stringify({
         householdCode: 'USR-NUEVO1',
         dayIndex: 0,
@@ -243,7 +310,7 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
 
     const badPantry = await fetch(`${baseUrl}/api/pantry`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(primarySession),
       body: JSON.stringify({
         householdCode: 'USR-NUEVO1',
         scanText: 'x'.repeat(HTTP_LIMITS.scanTextMaxLen + 5),
@@ -254,14 +321,14 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
 
     const okGrocery = await fetch(`${baseUrl}/api/grocery/toggle`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(primarySession),
       body: JSON.stringify({ householdCode: 'USR-NUEVO1', ingredientId: 'arroz' }),
     });
     assert.equal(okGrocery.status, 200);
 
     const badDiary = await fetch(`${baseUrl}/api/diary/log`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(primarySession),
       body: JSON.stringify({
         householdCode: 'USR-NUEVO1',
         slotType: 'almuerzo',
@@ -275,7 +342,7 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
 
     const badDelete = await fetch(`${baseUrl}/api/diary/delete`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(primarySession),
       body: JSON.stringify({ householdCode: 'USR-NUEVO1', logId: '../etc/passwd' }),
     });
     assert.equal(badDelete.status, 400);
@@ -283,9 +350,10 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
   });
 
   it('Test 6: Valida límites de recetas (URL, ingredientes y máximo por hogar)', async () => {
+    const recSession = await createTestSession(baseUrl, 'USR-REC01');
     const badUrl = await fetch(`${baseUrl}/api/recipes/import`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(recSession),
       body: JSON.stringify({
         householdCode: 'USR-REC01',
         title: 'Receta insegura',
@@ -299,7 +367,7 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
 
     const tooManyIngs = await fetch(`${baseUrl}/api/recipes/import`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(recSession),
       body: JSON.stringify({
         householdCode: 'USR-REC01',
         title: 'Demasiados ingredientes',
@@ -311,6 +379,9 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
     assert.equal(((await tooManyIngs.json()) as { code: string }).code, 'TOO_MANY_INGREDIENTS');
 
     const limitStore = new NeatEatPeruStore(':memory:');
+    const actor = createSessionActor();
+    const limitCookie = `kp_session=${encodeSessionCookieValue(actor, TEST_SESSION_SECRET)}`;
+    await limitStore.ensureHouseholdWithOwner('USR-LIM01', actor.actorId);
     for (let i = 0; i < HTTP_LIMITS.maxCustomRecipesPerHousehold; i += 1) {
       await limitStore.addCustomRecipe('USR-LIM01', {
         id: `custom_limit_${i}`,
@@ -340,7 +411,7 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
       'POST',
       '/api/recipes/import',
       { householdCode: 'USR-LIM01', title: 'Receta 51', slotTypes: ['almuerzo'], rawIngredientsText: 'pollo' },
-      undefined,
+      { host: 'localhost', 'content-type': 'application/json', cookie: limitCookie, 'x-csrf-token': actor.csrfToken },
       limitStore
     );
     assert.equal(overLimit.statusCode, 422);
@@ -348,10 +419,10 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
   });
 
   it('Test 7: Aplica límites de payload (413), Media Type (415), profundidad y paridad con req.body de Vercel', async () => {
-    const oversized = JSON.stringify({ householdCode: 'USR-BIG', scanText: 'a'.repeat(HTTP_LIMITS.maxPayloadBytes + 200) });
+    const oversized = JSON.stringify({ householdCode: 'USR-NUEVO1', scanText: 'a'.repeat(HTTP_LIMITS.maxPayloadBytes + 200) });
     const bigStreamRes = await fetch(`${baseUrl}/api/pantry`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(primarySession),
       body: oversized,
     });
     assert.equal(bigStreamRes.status, 413);
@@ -359,8 +430,8 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
     const bigPreParsed = await invokeHandlerWithPreParsedBody(
       'POST',
       '/api/pantry',
-      { householdCode: 'USR-BIG', scanText: 'a'.repeat(HTTP_LIMITS.maxPayloadBytes + 200) },
-      undefined,
+      { householdCode: 'USR-NUEVO1', scanText: 'a'.repeat(HTTP_LIMITS.maxPayloadBytes + 200) },
+      { host: 'localhost', 'content-type': 'application/json', cookie: primarySession.cookie, 'x-csrf-token': primarySession.csrfToken },
       testStore
     );
     assert.equal(bigPreParsed.statusCode, 413);
@@ -368,26 +439,46 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
 
     const badMediaType = await fetch(`${baseUrl}/api/pantry`, {
       method: 'POST',
-      headers: { 'Content-Type': 'text/plain' },
+      headers: authHeaders(primarySession, { 'Content-Type': 'text/plain' }),
       body: 'pollo',
     });
     assert.equal(badMediaType.status, 415);
 
-    const deepObj = { householdCode: 'USR-DEEP', a: { b: { c: { d: { e: { f: { g: 1 } } } } } } };
-    const deepRes = await invokeHandlerWithPreParsedBody('POST', '/api/onboarding', deepObj, undefined, testStore);
+    const deepObj = { householdCode: 'USR-NUEVO1', a: { b: { c: { d: { e: { f: { g: 1 } } } } } } };
+    const deepRes = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/onboarding',
+      deepObj,
+      { host: 'localhost', 'content-type': 'application/json', cookie: primarySession.cookie, 'x-csrf-token': primarySession.csrfToken },
+      testStore
+    );
     assert.equal(deepRes.statusCode, 400);
     assert.equal(deepRes.json.code, 'JSON_MAX_DEPTH_EXCEEDED');
 
-    const protoBody = JSON.parse('{"householdCode":"USR-PROTO","__proto__":{"polluted":true}}');
-    const protoRes = await invokeHandlerWithPreParsedBody('POST', '/api/plan/regenerate', protoBody, undefined, testStore);
+    const protoBody = JSON.parse('{"householdCode":"USR-NUEVO1","__proto__":{"polluted":true}}');
+    const protoRes = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/plan/regenerate',
+      protoBody,
+      { host: 'localhost', 'content-type': 'application/json', cookie: primarySession.cookie, 'x-csrf-token': primarySession.csrfToken },
+      testStore
+    );
     assert.equal(protoRes.statusCode, 400);
     assert.equal(protoRes.json.code, 'FORBIDDEN_KEY');
 
     const brokenStore = new NeatEatPeruStore(':memory:');
+    const brokenActor = createSessionActor();
+    await brokenStore.ensureHouseholdWithOwner('USR-ERR01', brokenActor.actorId);
     brokenStore.ensureHousehold = async () => {
       throw new Error('SECRET_INTERNAL_DB_URL=postgres://private');
     };
-    const safe500 = await invokeHandlerWithPreParsedBody('GET', '/api/bootstrap?household=USR-ERR01', undefined, { host: 'localhost' }, brokenStore);
+    const safe500 = await invokeHandlerWithPreParsedBody(
+      'GET',
+      '/api/bootstrap?household=USR-ERR01',
+      undefined,
+      { host: 'localhost', cookie: `kp_session=${encodeSessionCookieValue(brokenActor, TEST_SESSION_SECRET)}` },
+      brokenStore
+    );
     assert.equal(safe500.statusCode, 500);
     assert.equal(safe500.json.code, 'INTERNAL_ERROR');
     assert.ok(!JSON.stringify(safe500.json).includes('SECRET_INTERNAL_DB_URL'));
@@ -396,6 +487,9 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
   it('Test 8: Registro diario reversible, idempotente y con fecha local America/Lima inyectable', async () => {
     let fakeNow = new Date('2026-12-24T04:50:00Z'); // 2026-12-23 23:50 en Lima (día distinto a UTC)
     const clockStore = new NeatEatPeruStore(':memory:', () => fakeNow);
+    const clockActor = createSessionActor(fakeNow.getTime());
+    await clockStore.ensureHouseholdWithOwner('USR-DIA01', clockActor.actorId);
+    const clockCookie = `kp_session=${encodeSessionCookieValue(clockActor, TEST_SESSION_SECRET, )}`;
     assert.equal(clockStore.getTodayIso(), '2026-12-23');
 
     await clockStore.updateConfigAndRegenerate('USR-DIA01', {
@@ -411,7 +505,6 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
       activeMealSlots: ['desayuno', 'almuerzo', 'cena'],
     });
 
-    // Registro manual independiente no debe ser afectado por desmarcar comidas del plan
     await clockStore.addFoodLog('USR-DIA01', {
       dateIso: '2026-12-23',
       slotType: 'snack',
@@ -424,7 +517,6 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
       source: 'manual',
     });
 
-    // Marcar desayuno y almuerzo explícitamente; repetir marcar NO duplica registros
     await clockStore.toggleMealEaten('USR-DIA01', 0, 'desayuno', true);
     await clockStore.toggleMealEaten('USR-DIA01', 0, 'almuerzo', true);
     const afterDupMark = await clockStore.toggleMealEaten('USR-DIA01', 0, 'almuerzo', true);
@@ -432,19 +524,18 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
     assert.equal(lunchLogs.length, 1);
     assert.equal(lunchLogs[0].id, 'plan_USR-DIA01_d0_almuerzo');
     assert.equal(lunchLogs[0].dateIso, '2026-12-23');
-    assert.equal(afterDupMark.todayLogs.length, 3); // desayuno + almuerzo + manual
+    assert.equal(afterDupMark.todayLogs.length, 3);
 
-    // Comprobar que el endpoint HTTP también acepta `eaten` booleano e idempotencia
     const httpUnmark = await invokeHandlerWithPreParsedBody(
       'POST',
       '/api/plan/toggle-eaten',
       { householdCode: 'USR-DIA01', dayIndex: 0, slotType: 'almuerzo', eaten: false },
-      undefined,
-      clockStore
+      { host: 'localhost', 'content-type': 'application/json', cookie: clockCookie, 'x-csrf-token': clockActor.csrfToken },
+      clockStore,
+      { sessionSecret: TEST_SESSION_SECRET, secureCookies: false, nowMs: () => fakeNow.getTime() }
     );
     assert.equal(httpUnmark.statusCode, 200);
 
-    // Repetir desmarcar debe ser idempotente y NO afectar desayuno ni registro manual
     const afterDupUnmark = await clockStore.toggleMealEaten('USR-DIA01', 0, 'almuerzo', false);
     assert.equal(afterDupUnmark.todayLogs.filter((l) => l.slotType === 'almuerzo').length, 0);
     assert.equal(afterDupUnmark.todayLogs.filter((l) => l.slotType === 'desayuno').length, 1);
@@ -453,28 +544,268 @@ describe('NeatEat Perú MVP WebApp API + SQLite (@neateat-peru/web)', () => {
     assert.equal(mealAfterUnmark?.eaten, false);
     assert.equal(mealAfterUnmark?.eatenLogId, undefined);
 
-    // Cruce de medianoche en Lima: 2026-12-24T05:05:00Z -> 2026-12-24 00:05 en Lima
     fakeNow = new Date('2026-12-24T05:05:00Z');
     assert.equal(clockStore.getTodayIso(), '2026-12-24');
     const nextDayState = await clockStore.getHouseholdState('USR-DIA01');
     assert.equal(nextDayState.todayLogs.length, 0);
 
-    // Desmarcar desayuno marcado ayer (23/12) al cruzar medianoche (24/12) también revierte su ID estable
     await clockStore.toggleMealEaten('USR-DIA01', 0, 'desayuno', false);
     fakeNow = new Date('2026-12-24T04:55:00Z');
     const prevDayAfterRevert = await clockStore.getHouseholdState('USR-DIA01');
     assert.equal(prevDayAfterRevert.todayLogs.filter((l) => l.slotType === 'desayuno').length, 0);
     assert.equal(prevDayAfterRevert.todayLogs.filter((l) => l.source === 'manual').length, 1);
 
-    // Validar rechazo de `eaten` no booleano
     const badEaten = await invokeHandlerWithPreParsedBody(
       'POST',
       '/api/plan/toggle-eaten',
       { householdCode: 'USR-DIA01', dayIndex: 0, slotType: 'almuerzo', eaten: 'si' },
-      undefined,
-      clockStore
+      { host: 'localhost', 'content-type': 'application/json', cookie: clockCookie, 'x-csrf-token': clockActor.csrfToken },
+      clockStore,
+      { sessionSecret: TEST_SESSION_SECRET, secureCookies: false, nowMs: () => fakeNow.getTime() }
     );
     assert.equal(badEaten.statusCode, 400);
     assert.equal(badEaten.json.code, 'INVALID_BOOLEAN');
+  });
+
+  it('Test 9: TASK-005 — Sesión obligatoria (401), CSRF (403), aislamiento de hogares y sin fuga de existencia', async () => {
+    // Sin sesión -> 401
+    const noAuthRead = await fetch(`${baseUrl}/api/bootstrap?household=USR-NUEVO1`);
+    assert.equal(noAuthRead.status, 401);
+    const noAuthMut = await fetch(`${baseUrl}/api/plan/regenerate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ householdCode: 'USR-NUEVO1' }),
+    });
+    assert.equal(noAuthMut.status, 401);
+
+    // Cookie manipulada -> 401
+    const tamperedCookie = `${primarySession.cookie}tampered`;
+    const tamperedRes = await fetch(`${baseUrl}/api/bootstrap?household=USR-NUEVO1`, {
+      headers: { Cookie: tamperedCookie },
+    });
+    assert.equal(tamperedRes.status, 401);
+
+    // CSRF faltante o inválido -> 403
+    const missingCsrf = await fetch(`${baseUrl}/api/plan/regenerate`, {
+      method: 'POST',
+      headers: { Cookie: primarySession.cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ householdCode: 'USR-NUEVO1' }),
+    });
+    assert.equal(missingCsrf.status, 403);
+    assert.equal(((await missingCsrf.json()) as { code: string }).code, 'CSRF_INVALID');
+
+    // Segundo usuario no puede leer, editar, resetear ni apropiarse de hogar ajeno
+    const attacker = await createTestSession(baseUrl);
+    const readOther = await fetch(`${baseUrl}/api/bootstrap?household=USR-NUEVO1`, {
+      headers: { Cookie: attacker.cookie },
+    });
+    assert.equal(readOther.status, 403);
+    const readOtherBody = (await readOther.json()) as { error: string; code: string };
+
+    // Hogar inexistente devuelve EXACTAMENTE el mismo error genérico (sin fuga de existencia)
+    const readNonExistent = await fetch(`${baseUrl}/api/bootstrap?household=USR-NOEXIST99`, {
+      headers: { Cookie: attacker.cookie },
+    });
+    assert.equal(readNonExistent.status, 403);
+    const readNonExistentBody = (await readNonExistent.json()) as { error: string; code: string };
+    assert.deepEqual(readOtherBody, readNonExistentBody);
+
+    const mutateOther = await fetch(`${baseUrl}/api/pantry`, {
+      method: 'POST',
+      headers: authHeaders(attacker),
+      body: JSON.stringify({ householdCode: 'USR-NUEVO1', pantryIds: ['pollo_pechuga'] }),
+    });
+    assert.equal(mutateOther.status, 403);
+
+    const resetOther = await fetch(`${baseUrl}/api/profile/reset`, {
+      method: 'POST',
+      headers: authHeaders(attacker),
+      body: JSON.stringify({ householdCode: 'USR-NUEVO1', confirmReset: true }),
+    });
+    assert.equal(resetOther.status, 403);
+
+    // Intento de reclamar hogar ya existente vía /api/auth/session -> 403
+    const stealSession = await fetch(`${baseUrl}/api/auth/session`, {
+      method: 'POST',
+      headers: { Cookie: attacker.cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ householdCode: 'USR-NUEVO1' }),
+    });
+    assert.equal(stealSession.status, 403);
+
+    // clientState manipulado no altera ownership ni permisos
+    const clientStateAttack = await fetch(`${baseUrl}/api/onboarding`, {
+      method: 'POST',
+      headers: authHeaders(attacker),
+      body: JSON.stringify({
+        householdCode: attacker.householdCode,
+        clientState: { role: 'owner', householdCode: 'USR-NUEVO1' },
+        profile: {
+          name: 'Attacker',
+          sex: 'M',
+          age: 25,
+          weightKg: 70,
+          heightCm: 175,
+          activityLevel: 'ligero',
+          goal: 'mantener',
+        },
+      }),
+    });
+    assert.equal(clientStateAttack.status, 400);
+    assert.equal(((await clientStateAttack.json()) as { code: string }).code, 'DERIVED_FIELD_NOT_ALLOWED');
+  });
+
+  it('Test 10: TASK-005 — Invitaciones con hash SHA-256 (válida, expirada, reutilizada, revocada y rol member)', async () => {
+    let fakeNowMs = Date.parse('2026-12-23T18:00:00Z');
+    const invStore = new NeatEatPeruStore(':memory:', () => new Date(fakeNowMs));
+    const owner = createSessionActor(fakeNowMs);
+    const member = createSessionActor(fakeNowMs);
+    await invStore.ensureHouseholdWithOwner('USR-INV01', owner.actorId);
+    const opts: ServerRuntimeOptions = {
+      sessionSecret: TEST_SESSION_SECRET,
+      secureCookies: false,
+      nowMs: () => fakeNowMs,
+    };
+    const ownerHeaders = {
+      host: 'localhost',
+      'content-type': 'application/json',
+      cookie: `kp_session=${encodeSessionCookieValue(owner, TEST_SESSION_SECRET)}`,
+      'x-csrf-token': owner.csrfToken,
+    };
+    const memberHeaders = {
+      host: 'localhost',
+      'content-type': 'application/json',
+      cookie: `kp_session=${encodeSessionCookieValue(member, TEST_SESSION_SECRET)}`,
+      'x-csrf-token': member.csrfToken,
+    };
+
+    // Owner crea invitación válida
+    const createRes = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/households/invites',
+      { householdCode: 'USR-INV01' },
+      ownerHeaders,
+      invStore,
+      opts
+    );
+    assert.equal(createRes.statusCode, 201);
+    const rawToken = String(createRes.json.inviteToken);
+    assert.ok(rawToken.length >= 32);
+
+    // Invitación manipulada -> 400
+    const badTokenRes = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/households/invites/accept',
+      { token: `${rawToken.slice(0, -1)}Z` },
+      memberHeaders,
+      invStore,
+      opts
+    );
+    assert.equal(badTokenRes.statusCode, 400);
+    assert.equal(badTokenRes.json.code, 'INVITE_INVALID_OR_EXPIRED');
+
+    // Member acepta invitación válida
+    const acceptRes = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/households/invites/accept',
+      { token: rawToken },
+      memberHeaders,
+      invStore,
+      opts
+    );
+    assert.equal(acceptRes.statusCode, 200);
+    assert.equal(acceptRes.json.householdCode, 'USR-INV01');
+    assert.equal(acceptRes.json.role, 'member');
+
+    // Reutilizar el mismo token -> rechazado
+    const reuseRes = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/households/invites/accept',
+      { token: rawToken },
+      memberHeaders,
+      invStore,
+      opts
+    );
+    assert.equal(reuseRes.statusCode, 400);
+
+    // Member puede leer el hogar pero NO resetear ni crear nuevas invitaciones
+    const memberRead = await invokeHandlerWithPreParsedBody(
+      'GET',
+      '/api/bootstrap?household=USR-INV01',
+      undefined,
+      { host: 'localhost', cookie: memberHeaders.cookie },
+      invStore,
+      opts
+    );
+    assert.equal(memberRead.statusCode, 200);
+
+    const memberReset = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/profile/reset',
+      { householdCode: 'USR-INV01', confirmReset: true },
+      memberHeaders,
+      invStore,
+      opts
+    );
+    assert.equal(memberReset.statusCode, 403);
+
+    const memberInvite = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/households/invites',
+      { householdCode: 'USR-INV01' },
+      memberHeaders,
+      invStore,
+      opts
+    );
+    assert.equal(memberInvite.statusCode, 403);
+
+    // Expiración de token (avanzar 25h)
+    const expRes = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/households/invites',
+      { householdCode: 'USR-INV01' },
+      ownerHeaders,
+      invStore,
+      opts
+    );
+    const expToken = String(expRes.json.inviteToken);
+    fakeNowMs += 25 * 60 * 60 * 1000;
+    const expiredAccept = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/households/invites/accept',
+      { token: expToken },
+      memberHeaders,
+      invStore,
+      opts
+    );
+    assert.equal(expiredAccept.statusCode, 400);
+
+    // Fail-closed en producción si falta SESSION_SECRET
+    const prodNoSecret = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/auth/session',
+      {},
+      { host: 'localhost', 'content-type': 'application/json' },
+      invStore,
+      { isProduction: true, sessionSecret: '' }
+    );
+    assert.equal(prodNoSecret.statusCode, 503);
+    assert.equal(prodNoSecret.json.code, 'AUTH_NOT_CONFIGURED');
+
+    // Pruebas unitarias puras de auth.ts
+    assert.equal(verifySessionCookieValue('bad.sig', TEST_SESSION_SECRET), null);
+    assert.equal(authorizeHouseholdAction(null, null, 'read').allowed, false);
+    const revokedHash = hashInviteToken('sample-token-value-1234567890');
+    assert.equal(
+      isInviteUsable({
+        tokenHash: revokedHash,
+        householdCode: 'USR-INV01',
+        createdByActorId: owner.actorId,
+        expiresAt: new Date(fakeNowMs + 60_000).toISOString(),
+        usedAt: null,
+        revokedAt: new Date(fakeNowMs).toISOString(),
+        createdAt: new Date(fakeNowMs).toISOString(),
+      }),
+      false
+    );
   });
 });

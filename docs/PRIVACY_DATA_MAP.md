@@ -6,7 +6,7 @@ El MVP procesa los datos mínimos indispensables para calcular metas referencial
 ## 2. Inventario de datos recogidos
 | Categoría | Campos actuales | Finalidad | Minimización / Riesgo | Retención / Eliminación |
 | :--- | :--- | :--- | :--- | :--- |
-| Identificador de hogar | `householdCode` | Agrupar plan y compras | Seudónimo técnico; migración prevista a sesión firmada en `TASK-005` | Borrable vía reset/eliminación (`TASK-006`) |
+| Identificador de hogar y sesión | `householdCode`, `actor_id` (cookie `HttpOnly` firmada HMAC-SHA256), `token_hash` (SHA-256 de invitaciones) | Control de acceso y ownership por hogar | Seudónimos; ningún token en claro se guarda en BD ni en logs | Sesión expira en 7 días (logout limpia cookie); invitaciones expiran en 24h o uso único; rotación de `SESSION_SECRET` invalida sesiones |
 | Parámetros corporales | Sexo, edad, peso, talla, nivel de actividad, objetivo | Cálculo referencial TMB/TDEE | No pedir nombre real completo ni DNI/teléfono/correo en piloto | Editable o eliminable bajo demanda del hogar |
 | Preferencias y restricciones | Dieta, alergias, rechazos, equipos cocina | Filtrar recetas compatibles | No usar estos campos en logs ni eventos analíticos (`Sprint 5`) | Sobrescrito al actualizar o resetear perfil |
 | Operación semanal | Despensa, compras marcadas, recetas propias, diario del día | Lista de compras y seguimiento | Sin rastreo de ubicación ni facturación | Reset limpia registros; borrado total en `TASK-006` |

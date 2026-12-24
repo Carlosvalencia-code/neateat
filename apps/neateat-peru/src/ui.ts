@@ -1221,10 +1221,32 @@ export function renderWebAppHtml(): string {
       setTimeout(() => el.classList.remove('show'), 2500);
     }
 
+    let csrfToken = '';
+
+    async function ensureSession() {
+      const res = await fetch('/api/auth/session', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'No se pudo iniciar sesión');
+      csrfToken = data.csrfToken || '';
+      if (data.householdCode) {
+        householdCode = data.householdCode;
+        localStorage.setItem('neateat_pe_household', householdCode);
+      }
+      return data;
+    }
+
     async function api(path, method = 'GET', body = null) {
       const sep = path.includes('?') ? '&' : '?';
       const url = path + sep + 'household=' + encodeURIComponent(householdCode);
-      const opts = { method, headers: {} };
+      const opts = { method, credentials: 'same-origin', headers: {} };
+      if (csrfToken && method !== 'GET') {
+        opts.headers['X-CSRF-Token'] = csrfToken;
+      }
       if (body !== null) {
         opts.headers['Content-Type'] = 'application/json';
         opts.body = JSON.stringify({ ...body, householdCode });
@@ -1236,6 +1258,7 @@ export function renderWebAppHtml(): string {
     }
 
     async function bootstrap() {
+      await ensureSession();
       const data = await api('/api/bootstrap');
       appData = data;
       syncViewMode();
