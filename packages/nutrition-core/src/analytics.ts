@@ -90,13 +90,22 @@ export interface AnalyticsEventRecord {
   createdAt: string;
 }
 
+export function resolveAnalyticsSalt(explicitSalt?: string): string {
+  const fromArg = explicitSalt?.trim();
+  if (fromArg) return fromArg;
+  const fromEnv = process.env.ANALYTICS_SALT?.trim();
+  if (fromEnv) return fromEnv;
+  return 'meal-planner-pe-analytics-v1';
+}
+
 /**
  * Genera un identificador seudónimo unidireccional (SHA-256 truncado a 24 hex)
  * para métricas de activación y retorno sin almacenar householdCode ni actorId en claro.
  */
-export function derivePseudonymousId(householdCode: string, salt = 'meal-planner-pe-analytics-v1'): string {
+export function derivePseudonymousId(householdCode: string, salt?: string): string {
   const normalized = householdCode.trim().toUpperCase();
-  return `ps_${createHash('sha256').update(`${salt}:${normalized}`, 'utf8').digest('hex').slice(0, 24)}`;
+  const effectiveSalt = resolveAnalyticsSalt(salt);
+  return `ps_${createHash('sha256').update(`${effectiveSalt}:${normalized}`, 'utf8').digest('hex').slice(0, 24)}`;
 }
 
 export function buildAnalyticsEvent(input: {

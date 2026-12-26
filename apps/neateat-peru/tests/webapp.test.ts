@@ -991,5 +991,28 @@ describe('KuskaPlan Piloto WebApp API + Auth + SQLite (@neateat-peru/web)', () =
     const storeSecondDelete = await t6Store.deleteHousehold('USR-T6H01');
     assert.equal(storeSecondDelete.deleted, false);
     assert.equal(storeSecondDelete.alreadyDeleted, true);
+
+    // 10. TASK-004B — swapMeal sobre una comida ya consumida revierte exactamente su log previo
+    const swapStore = new NeatEatPeruStore(':memory:');
+    await swapStore.updateConfigAndRegenerate('USR-SWP01', {
+      profile: {
+        name: 'Test',
+        sex: 'M',
+        age: 30,
+        weightKg: 74,
+        heightCm: 174,
+        activityLevel: 'moderado',
+        goal: 'mantener',
+      },
+      activeMealSlots: ['desayuno', 'almuerzo', 'cena'],
+    });
+    const marked = await swapStore.toggleMealEaten('USR-SWP01', 0, 'almuerzo', true);
+    assert.equal(marked.todayLogs.filter((l) => l.slotType === 'almuerzo').length, 1);
+
+    const afterSwap = await swapStore.swapMeal('USR-SWP01', 0, 'almuerzo', 'rec_pollo_plancha_quinua_palta');
+    assert.equal(afterSwap.todayLogs.filter((l) => l.slotType === 'almuerzo').length, 0);
+    const swappedMeal = afterSwap.plan.days[0].meals.find((m) => m.slotType === 'almuerzo');
+    assert.equal(swappedMeal?.eaten, false);
+    assert.equal(swappedMeal?.eatenLogId, undefined);
   });
 });

@@ -31,12 +31,14 @@ export function normalizePurchaseQuantity(
   }
 
   if (ingredient.commercialUnitLabel.startsWith('jaba')) {
-    const eggsCount = Math.max(3, Math.ceil(gramsToBuy / 55));
+    const rawEggs = Math.max(3, Math.ceil(gramsToBuy / 55));
+    const eggsCount = Math.ceil(rawEggs / 3) * 3;
+    const jabaFraction = Number((eggsCount / 15).toFixed(2));
     return {
-      unitsToBuy: Number((eggsCount / 15).toFixed(2)),
+      unitsToBuy: jabaFraction,
       displayQuantity:
         eggsCount >= 15
-          ? `${eggsCount} unid (${(eggsCount / 15).toFixed(1)} jaba)`
+          ? `${eggsCount} unid (${jabaFraction} jaba)`
           : `${eggsCount} unid`,
     };
   }
@@ -126,16 +128,28 @@ export function buildConsolidatedGroceryList(
 
   items.sort((a, b) => a.aisle.localeCompare(b.aisle) || a.name.localeCompare(b.name));
 
-  const whatsappText = formatGroceryListForWhatsApp(items, channel, totalEstimatedPen);
+  const roundedTotal = Number(totalEstimatedPen.toFixed(2));
+  const roundedPantrySavings = Number(pantrySavingsPen.toFixed(2));
+  const plannedCostPen = Number((plan.totalEstimatedCostPen ?? 0).toFixed(2));
+  const roundingDeltaPen = Number((roundedTotal - plannedCostPen).toFixed(2));
+
+  const whatsappText = formatGroceryListForWhatsApp(
+    items,
+    channel,
+    roundedTotal,
+    roundedPantrySavings
+  );
 
   return {
     channel,
     weeklyBudgetPen: plan.weeklyBudgetPen,
-    totalEstimatedPen: Number(totalEstimatedPen.toFixed(2)),
+    totalEstimatedPen: roundedTotal,
     totalMercadoPen: Number(totalMercadoPen.toFixed(2)),
     totalSuperPen: Number(totalSuperPen.toFixed(2)),
     savingsVsSuperPen: Number(Math.max(0, totalSuperPen - totalMercadoPen).toFixed(2)),
-    pantrySavingsPen: Number(pantrySavingsPen.toFixed(2)),
+    pantrySavingsPen: roundedPantrySavings,
+    plannedCostPen,
+    roundingDeltaPen,
     items,
     whatsappText,
   };
@@ -144,7 +158,8 @@ export function buildConsolidatedGroceryList(
 export function formatGroceryListForWhatsApp(
   items: GroceryLineItem[],
   channel: ShoppingChannel,
-  totalEstimatedPen: number
+  totalEstimatedPen: number,
+  pantrySavingsPen = 0
 ): string {
   const channelNames: Record<ShoppingChannel, string> = {
     mercado: 'Mercado de Barrio',
@@ -157,8 +172,11 @@ export function formatGroceryListForWhatsApp(
   const lines: string[] = [
     `🛒 *Lista Semanal ${BRAND_CONFIG.displayName}* (${channelNames[channel]})`,
     `💰 Estimado referencial: *S/ ${totalEstimatedPen.toFixed(2)}*`,
-    '',
   ];
+  if (pantrySavingsPen > 0) {
+    lines.push(`🧊 Ahorro por despensa: *-S/ ${pantrySavingsPen.toFixed(2)}*`);
+  }
+  lines.push('');
 
   let currentAisle = '';
   for (const item of items) {

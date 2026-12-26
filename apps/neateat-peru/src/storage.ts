@@ -391,6 +391,11 @@ export class NeatEatPeruStore implements INeatEatStore {
       throw new Error('Receta no encontrada en el catálogo');
     }
 
+    const code = current.config.householdCode;
+    const prevMeal = current.plan.days
+      .find((d) => d.dayIndex === dayIndex)
+      ?.meals.find((m) => m.slotType === slotType);
+
     const updatedPlan = swapMealInPlan(
       current.plan,
       dayIndex,
@@ -401,13 +406,22 @@ export class NeatEatPeruStore implements INeatEatStore {
     );
 
     this.saveHouseholdRaw(
-      current.config.householdCode,
+      code,
       current.config,
       updatedPlan,
       current.pantryIds,
       current.checkedGroceryIds
     );
-    return this.getHouseholdState(current.config.householdCode);
+
+    // TASK-004B: si la comida reemplazada estaba marcada como consumida, revertir su log previo.
+    if (prevMeal?.eaten) {
+      const targetLogId = prevMeal.eatenLogId || buildPlanMealLogId(code, dayIndex, slotType);
+      this.db
+        .prepare('DELETE FROM daily_food_logs WHERE id = ? AND household_code = ?')
+        .run(targetLogId, code);
+    }
+
+    return this.getHouseholdState(code);
   }
 
   public async toggleMealEaten(
@@ -994,6 +1008,11 @@ export class SupabaseStore implements INeatEatStore {
       throw new Error('Receta no encontrada en el catálogo');
     }
 
+    const code = current.config.householdCode;
+    const prevMeal = current.plan.days
+      .find((d) => d.dayIndex === dayIndex)
+      ?.meals.find((m) => m.slotType === slotType);
+
     const updatedPlan = swapMealInPlan(
       current.plan,
       dayIndex,
@@ -1004,13 +1023,23 @@ export class SupabaseStore implements INeatEatStore {
     );
 
     await this.saveHouseholdRaw(
-      current.config.householdCode,
+      code,
       current.config,
       updatedPlan,
       current.pantryIds,
       current.checkedGroceryIds
     );
-    return this.getHouseholdState(current.config.householdCode);
+
+    // TASK-004B: si la comida reemplazada estaba marcada como consumida, revertir su log previo.
+    if (prevMeal?.eaten) {
+      const targetLogId = prevMeal.eatenLogId || buildPlanMealLogId(code, dayIndex, slotType);
+      await this.rest(
+        `daily_food_logs?id=eq.${encodeURIComponent(targetLogId)}&household_code=eq.${encodeURIComponent(code)}`,
+        { method: 'DELETE' }
+      );
+    }
+
+    return this.getHouseholdState(code);
   }
 
   public async toggleMealEaten(
