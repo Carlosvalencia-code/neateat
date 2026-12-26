@@ -2,6 +2,7 @@ export * from './brand.ts';
 export * from './types.ts';
 export * from './dateUtils.ts';
 export * from './auth.ts';
+export * from './analytics.ts';
 export * from './contracts.ts';
 export * from './calculator.ts';
 export * from './catalog.ts';

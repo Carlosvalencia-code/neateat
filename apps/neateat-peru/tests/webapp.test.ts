@@ -808,4 +808,188 @@ describe('KuskaPlan Piloto WebApp API + Auth + SQLite (@neateat-peru/web)', () =
       false
     );
   });
+
+  it('Test 11: TASK-006 — Analítica mínima seudónima, exportación WhatsApp y borrado idempotente', async () => {
+    const t6Store = new NeatEatPeruStore(':memory:');
+    const owner = createSessionActor();
+    const member = createSessionActor();
+    const outsider = createSessionActor();
+    await t6Store.ensureHouseholdWithOwner('USR-T6H01', owner.actorId);
+    await t6Store.addHouseholdMember('USR-T6H01', member.actorId, 'member');
+    await t6Store.ensureHouseholdWithOwner('USR-T6H02', outsider.actorId);
+
+    const opts: ServerRuntimeOptions = { sessionSecret: TEST_SESSION_SECRET, secureCookies: false };
+    const mkHeaders = (a: typeof owner) => ({
+      host: 'localhost',
+      'content-type': 'application/json',
+      cookie: `kp_session=${encodeSessionCookieValue(a, TEST_SESSION_SECRET)}`,
+      'x-csrf-token': a.csrfToken,
+    });
+
+    // 1. Exportación con lista vacía (sin plan generado aún)
+    const emptyExport = await invokeHandlerWithPreParsedBody(
+      'GET',
+      '/api/groceries/export?household=USR-T6H01',
+      undefined,
+      { host: 'localhost', cookie: mkHeaders(owner).cookie },
+      t6Store,
+      opts
+    );
+    assert.equal(emptyExport.statusCode, 200);
+    assert.equal(emptyExport.json.format, 'whatsapp_text');
+    assert.equal(emptyExport.json.isEmpty, true);
+    assert.equal(emptyExport.json.itemCount, 0);
+    assert.ok(String(emptyExport.json.whatsappText).includes('No hay compras pendientes'));
+
+    // 2. Evento válido seudónimo (sin householdCode ni PII en BD)
+    const validEvt = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/analytics/event',
+      {
+        householdCode: 'USR-T6H01',
+        eventName: 'onboarding_started',
+        metadata: { channel: 'mercado', mealPrepMode: true },
+      },
+      mkHeaders(owner),
+      t6Store,
+      opts
+    );
+    assert.equal(validEvt.statusCode, 201);
+    assert.equal(validEvt.json.eventName, 'onboarding_started');
+
+    const storedEvents = await t6Store.listAnalyticsEvents();
+    assert.ok(storedEvents.length >= 2); // grocery_list_exported + onboarding_started
+    const serializedEvents = JSON.stringify(storedEvents);
+    assert.ok(!serializedEvents.includes('USR-T6H01'));
+    assert.ok(!serializedEvents.includes(owner.actorId));
+    assert.ok(storedEvents.every((e) => e.pseudonymousId.startsWith('ps_')));
+
+    // 3. Eventos con datos sensibles rechazados explícitamente
+    for (const badMeta of [
+      { peso: 72 },
+      { weightKg: 72 },
+      { talla: 170 },
+      { edad: 30 },
+      { alergias: 'mani' },
+      { macros: '2000' },
+      { foodName: 'pollo' },
+      { email: 'x@example.com' },
+    ]) {
+      const res = await invokeHandlerWithPreParsedBody(
+        'POST',
+        '/api/analytics/event',
+        { householdCode: 'USR-T6H01', eventName: 'grocery_list_opened', metadata: badMeta },
+        mkHeaders(owner),
+        t6Store,
+        opts
+      );
+      assert.equal(res.statusCode, 400);
+      assert.equal(res.json.code, 'SENSITIVE_FIELD_FORBIDDEN');
+    }
+
+    // 4. Evento con metadata excesiva rechazado
+    const tooManyMeta = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/analytics/event',
+      {
+        householdCode: 'USR-T6H01',
+        eventName: 'grocery_list_opened',
+        metadata: { a: 1, b: 2, c: 3, d: 4, e: 5 },
+      },
+      mkHeaders(owner),
+      t6Store,
+      opts
+    );
+    assert.equal(tooManyMeta.statusCode, 400);
+    assert.equal(tooManyMeta.json.code, 'METADATA_TOO_LARGE');
+
+    // 5. Payload excesivo en analítica -> 413
+    const hugeEvt = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/analytics/event',
+      {
+        householdCode: 'USR-T6H01',
+        eventName: 'grocery_list_opened',
+        metadata: { channel: 'x'.repeat(HTTP_LIMITS.maxPayloadBytes + 50) },
+      },
+      mkHeaders(owner),
+      t6Store,
+      opts
+    );
+    assert.equal(hugeEvt.statusCode, 413);
+
+    // 6. Usuario no autorizado intentando exportar o borrar hogar ajeno -> 403
+    const unauthExport = await invokeHandlerWithPreParsedBody(
+      'GET',
+      '/api/groceries/export?household=USR-T6H01',
+      undefined,
+      { host: 'localhost', cookie: mkHeaders(outsider).cookie },
+      t6Store,
+      opts
+    );
+    assert.equal(unauthExport.statusCode, 403);
+
+    const unauthDelete = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/households/delete',
+      { householdCode: 'USR-T6H01', confirmDelete: true },
+      mkHeaders(outsider),
+      t6Store,
+      opts
+    );
+    assert.equal(unauthDelete.statusCode, 403);
+
+    // Member tampoco puede borrar el hogar -> 403
+    const memberDelete = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/households/delete',
+      { householdCode: 'USR-T6H01', confirmDelete: true },
+      mkHeaders(member),
+      t6Store,
+      opts
+    );
+    assert.equal(memberDelete.statusCode, 403);
+
+    // 7. Confirmación ausente -> 400 DELETE_CONFIRMATION_REQUIRED
+    const noConfirmDelete = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/households/delete',
+      { householdCode: 'USR-T6H01' },
+      mkHeaders(owner),
+      t6Store,
+      opts
+    );
+    assert.equal(noConfirmDelete.statusCode, 400);
+    assert.equal(noConfirmDelete.json.code, 'DELETE_CONFIRMATION_REQUIRED');
+
+    // 8. Owner borra su hogar -> 200; datos y membresías eliminados
+    const ownerDelete = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/households/delete',
+      { householdCode: 'USR-T6H01', confirmDelete: true },
+      mkHeaders(owner),
+      t6Store,
+      opts
+    );
+    assert.equal(ownerDelete.statusCode, 200);
+    assert.equal(ownerDelete.json.deleted, true);
+    assert.equal(ownerDelete.json.alreadyDeleted, false);
+    assert.equal(await t6Store.getHouseholdMembership('USR-T6H01', owner.actorId), null);
+    assert.equal(await t6Store.getHouseholdMembership('USR-T6H01', member.actorId), null);
+
+    // 9. Doble borrado: store es idempotente y HTTP responde 403 (propiedad ya eliminada, sin fuga)
+    const httpSecondDelete = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/households/delete',
+      { householdCode: 'USR-T6H01', confirmDelete: true },
+      mkHeaders(owner),
+      t6Store,
+      opts
+    );
+    assert.equal(httpSecondDelete.statusCode, 403);
+
+    const storeSecondDelete = await t6Store.deleteHousehold('USR-T6H01');
+    assert.equal(storeSecondDelete.deleted, false);
+    assert.equal(storeSecondDelete.alreadyDeleted, true);
+  });
 });

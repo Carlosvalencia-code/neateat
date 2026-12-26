@@ -1,3 +1,12 @@
+import {
+  ANALYTICS_ALLOWED_METADATA_KEYS,
+  ANALYTICS_EVENT_NAMES,
+  ANALYTICS_FORBIDDEN_KEYS,
+  ANALYTICS_MAX_METADATA_KEYS,
+  ANALYTICS_MAX_STRING_VALUE_LEN,
+  type AnalyticsEventName,
+  type AnalyticsSafeMetadata,
+} from './analytics.ts';
 import type {
   ActivityLevel,
   Allergen,
@@ -1056,4 +1065,122 @@ export function validateAcceptInviteRequest(raw: unknown): ValidatedAcceptInvite
     throw new ValidationError('Token de invitación inválido', 'INVALID_INVITE_TOKEN', 400, 'token');
   }
   return { token };
+}
+
+export interface ValidatedDeleteHouseholdRequest {
+  householdCode: string;
+  confirmDelete: true;
+}
+
+const DELETE_HOUSEHOLD_ALLOWED_KEYS = new Set(['householdCode', 'confirmDelete']);
+
+export function validateDeleteHouseholdRequest(
+  raw: unknown,
+  fallbackQueryHousehold: string
+): ValidatedDeleteHouseholdRequest {
+  const body = ensurePlainBody(raw);
+  rejectUnknownOrDerivedKeys(body, DELETE_HOUSEHOLD_ALLOWED_KEYS);
+  const confirmDelete = readBoolean(body.confirmDelete, 'confirmDelete', false);
+  if (confirmDelete !== true) {
+    throw new ValidationError(
+      'Debes confirmar explícitamente el borrado del hogar (confirmDelete: true)',
+      'DELETE_CONFIRMATION_REQUIRED',
+      400,
+      'confirmDelete'
+    );
+  }
+  return {
+    householdCode: resolveHouseholdCode(body, fallbackQueryHousehold),
+    confirmDelete: true,
+  };
+}
+
+export interface ValidatedAnalyticsEventRequest {
+  householdCode: string;
+  eventName: AnalyticsEventName;
+  metadata: AnalyticsSafeMetadata;
+}
+
+const ANALYTICS_EVENT_ALLOWED_KEYS = new Set(['householdCode', 'eventName', 'metadata']);
+
+export function validateAnalyticsEventRequest(
+  raw: unknown,
+  fallbackQueryHousehold: string
+): ValidatedAnalyticsEventRequest {
+  const body = ensurePlainBody(raw);
+  rejectUnknownOrDerivedKeys(body, ANALYTICS_EVENT_ALLOWED_KEYS);
+  const eventName = readEnum(body.eventName, 'eventName', ANALYTICS_EVENT_NAMES, {
+    required: true,
+  });
+
+  const metadata: AnalyticsSafeMetadata = {};
+  if (body.metadata !== undefined && body.metadata !== null) {
+    if (!isPlainObject(body.metadata)) {
+      throw new ValidationError(
+        "El campo 'metadata' debe ser un objeto JSON plano",
+        'INVALID_METADATA',
+        400,
+        'metadata'
+      );
+    }
+    const keys = Object.keys(body.metadata);
+    if (keys.length > ANALYTICS_MAX_METADATA_KEYS) {
+      throw new ValidationError(
+        `El campo 'metadata' excede el máximo de ${ANALYTICS_MAX_METADATA_KEYS} propiedades`,
+        'METADATA_TOO_LARGE',
+        400,
+        'metadata'
+      );
+    }
+    for (const key of keys) {
+      if (ANALYTICS_FORBIDDEN_KEYS.has(key)) {
+        throw new ValidationError(
+          `El campo '${key}' no está permitido en analítica por política de privacidad`,
+          'SENSITIVE_FIELD_FORBIDDEN',
+          400,
+          `metadata.${key}`
+        );
+      }
+      if (!ANALYTICS_ALLOWED_METADATA_KEYS.has(key)) {
+        throw new ValidationError(
+          `Propiedad de metadata no permitida: '${key}'`,
+          'UNKNOWN_METADATA_FIELD',
+          400,
+          `metadata.${key}`
+        );
+      }
+      const val = body.metadata[key];
+      if (key === 'channel') {
+        metadata.channel = readEnum(val, 'metadata.channel', SHOPPING_CHANNEL_VALUES, { required: true });
+      } else if (key === 'slotType') {
+        metadata.slotType = readEnum(val, 'metadata.slotType', MEAL_SLOT_VALUES, { required: true });
+      } else if (key === 'source') {
+        metadata.source = readEnum(val, 'metadata.source', DIARY_SOURCE_VALUES, { required: true });
+      } else if (key === 'format') {
+        const fmt = readString(val, 'metadata.format', {
+          required: true,
+          minLen: 1,
+          maxLen: ANALYTICS_MAX_STRING_VALUE_LEN,
+        });
+        if (fmt !== 'whatsapp_text') {
+          throw new ValidationError('Formato de exportación no permitido', 'INVALID_ENUM', 400, 'metadata.format');
+        }
+        metadata.format = 'whatsapp_text';
+      } else if (key === 'itemCount') {
+        metadata.itemCount = readNumber(val, 'metadata.itemCount', {
+          min: 0,
+          max: 500,
+          integer: true,
+        });
+      } else if (key === 'mealPrepMode') {
+        metadata.mealPrepMode = readBoolean(val, 'metadata.mealPrepMode', false);
+      }
+    }
+  }
+
+  return {
+    householdCode: resolveHouseholdCode(body, fallbackQueryHousehold),
+    eventName,
+    metadata,
+  };
 }
