@@ -243,6 +243,10 @@ export interface GrocerySummary {
   totalSuperPen: number;
   savingsVsSuperPen: number;
   pantrySavingsPen: number;
+  /** Costo teórico proporcional del plan antes de redondeo a unidades comerciales */
+  plannedCostPen?: number;
+  /** Diferencia (compra redondeada - costo planificado) para conciliación transparente */
+  roundingDeltaPen?: number;
   items: GroceryLineItem[];
   whatsappText: string;
 }

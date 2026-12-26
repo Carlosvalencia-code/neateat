@@ -325,11 +325,12 @@ export function generateWeeklyMealPlan(
         prevDayMealBySlot.has(slot)
       ) {
         const prev = prevDayMealBySlot.get(slot)!;
+        const prepMultiplier = computeServingsMultiplier(prev.recipe.kcal, adaptiveSlotKcal);
         const meal = buildPlannedMeal(
           dayIndex,
           slot,
           prev.recipe,
-          prev.multiplier,
+          prepMultiplier,
           householdServings,
           config.channel,
           true
@@ -341,7 +342,7 @@ export function generateWeeklyMealPlan(
 
       const pool = candidatesBySlot.get(slot) || [];
       const recentList = lastUsedBySlot.get(slot) || [];
-      const recentSet = new Set(recentList.slice(-2));
+      const recentSet = new Set(recentList.slice(-3));
       const targetSlotBudgetPen = dailyBudgetPen * slotShares[slot];
 
       const ranked = [...pool].sort((a, b) => {
@@ -350,7 +351,8 @@ export function generateWeeklyMealPlan(
         return sb - sa;
       });
 
-      const chosen = ranked[(dayIndex + idx) % Math.min(2, Math.max(1, ranked.length))] ?? ranked[0];
+      const windowSize = Math.min(4, Math.max(1, ranked.length));
+      const chosen = ranked[(dayIndex + idx) % windowSize] ?? ranked[0];
       if (!chosen) continue;
 
       const multiplier = computeServingsMultiplier(chosen.kcal, adaptiveSlotKcal);

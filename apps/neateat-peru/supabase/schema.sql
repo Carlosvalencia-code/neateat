@@ -73,3 +73,20 @@ create index if not exists idx_household_invites_household
 
 alter table public.household_members enable row level security;
 alter table public.household_invites enable row level security;
+
+-- TASK-006: Tabla aditiva y reversible para analítica mínima seudónima (sin PII ni datos clínicos).
+-- No aplicar automáticamente en Supabase remoto sin revisión explícita.
+-- Rollback seguro: drop table if exists public.analytics_events;
+create table if not exists public.analytics_events (
+  id text primary key,
+  pseudonymous_id text not null,
+  event_name text not null,
+  local_date_iso text not null,
+  metadata_json jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_analytics_events_pseudo_date
+  on public.analytics_events (pseudonymous_id, local_date_iso);
+
+alter table public.analytics_events enable row level security;

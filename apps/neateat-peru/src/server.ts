@@ -8,6 +8,7 @@ import {
   AuthConfigError,
   authorizeHouseholdAction,
   BRAND_CONFIG,
+  buildAnalyticsEvent,
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
   createInviteToken,
@@ -27,8 +28,10 @@ import {
   SESSION_COOKIE_NAME,
   TYPICAL_PERUVIAN_DISHES_INS,
   validateAcceptInviteRequest,
+  validateAnalyticsEventRequest,
   validateBootstrapQuery,
   validateCreateSessionRequest,
+  validateDeleteHouseholdRequest,
   validateDiaryDeleteRequest,
   validateDiaryLogRequest,
   validateGroceryToggleRequest,
@@ -42,6 +45,8 @@ import {
   ValidationError,
   verifyCsrfToken,
   verifySessionCookieValue,
+  type AnalyticsEventName,
+  type AnalyticsSafeMetadata,
   type HouseholdAction,
   type SessionActor,
 } from '../../../packages/nutrition-core/src/index.ts';
@@ -300,6 +305,27 @@ function generateNewHouseholdCode(): string {
   return `H-${randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
+async function safeEmitAnalyticsEvent(
+  appStore: INeatEatStore,
+  householdCode: string,
+  eventName: AnalyticsEventName,
+  metadata: AnalyticsSafeMetadata,
+  nowMs: number
+): Promise<void> {
+  try {
+    const event = buildAnalyticsEvent({
+      householdCode,
+      eventName,
+      localDateIso: appStore.getTodayIso(),
+      metadata,
+      nowIso: new Date(nowMs).toISOString(),
+    });
+    await appStore.recordAnalyticsEvent(event);
+  } catch {
+    // La analítica mínima nunca debe bloquear la operación principal del hogar.
+  }
+}
+
 export async function handleNeatEatRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -521,6 +547,20 @@ export async function handleNeatEatRequest(
         state.config.channel,
         state.customRecipes
       );
+      await safeEmitAnalyticsEvent(
+        appStore,
+        input.householdCode,
+        'onboarding_completed',
+        { channel: input.channel, mealPrepMode: input.mealPrepMode },
+        nowMs
+      );
+      await safeEmitAnalyticsEvent(
+        appStore,
+        input.householdCode,
+        'plan_generated',
+        { channel: input.channel, mealPrepMode: input.mealPrepMode },
+        nowMs
+      );
       sendJson(res, 200, { state, pantryMatches });
       return;
     }
@@ -536,6 +576,73 @@ export async function handleNeatEatRequest(
       return;
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/households/delete') {
+      const actor = requireSession(req, secret, nowMs, true);
+      const rawBody = await readJsonBody(req);
+      const input = validateDeleteHouseholdRequest(rawBody, queryHousehold);
+      await requireHouseholdAccess(appStore, actor, input.householdCode, 'delete_household');
+
+      const result = await appStore.deleteHousehold(input.householdCode);
+      sendJson(res, 200, {
+        householdCode: input.householdCode,
+        deleted: result.deleted,
+        alreadyDeleted: result.alreadyDeleted,
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/groceries/export') {
+      const actor = requireSession(req, secret, nowMs, false);
+      const householdCode = validateBootstrapQuery(url.searchParams.get('household'));
+      await requireHouseholdAccess(appStore, actor, householdCode, 'export_grocery');
+
+      const state = await appStore.ensureHousehold(householdCode);
+      const buyableItems = state.grocery.items.filter((it) => it.gramsToBuy > 0);
+      const whatsappText =
+        buyableItems.length > 0
+          ? state.grocery.whatsappText
+          : `🛒 *Lista Semanal ${BRAND_CONFIG.displayName}*\n\nNo hay compras pendientes en tu lista actual.`;
+
+      await safeEmitAnalyticsEvent(
+        appStore,
+        householdCode,
+        'grocery_list_exported',
+        { format: 'whatsapp_text', itemCount: buyableItems.length, channel: state.config.channel },
+        nowMs
+      );
+
+      sendJson(res, 200, {
+        format: 'whatsapp_text',
+        channel: state.config.channel,
+        itemCount: buyableItems.length,
+        isEmpty: buyableItems.length === 0,
+        whatsappText,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/analytics/event') {
+      const actor = requireSession(req, secret, nowMs, true);
+      const rawBody = await readJsonBody(req);
+      const input = validateAnalyticsEventRequest(rawBody, queryHousehold);
+      await requireHouseholdAccess(appStore, actor, input.householdCode, 'read');
+
+      const event = buildAnalyticsEvent({
+        householdCode: input.householdCode,
+        eventName: input.eventName,
+        localDateIso: appStore.getTodayIso(),
+        metadata: input.metadata,
+        nowIso: new Date(nowMs).toISOString(),
+      });
+      await appStore.recordAnalyticsEvent(event);
+      sendJson(res, 201, {
+        id: event.id,
+        eventName: event.eventName,
+        localDateIso: event.localDateIso,
+      });
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/plan/regenerate') {
       const actor = requireSession(req, secret, nowMs, true);
       const rawBody = await readJsonBody(req);
@@ -543,6 +650,13 @@ export async function handleNeatEatRequest(
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'mutate_plan');
 
       const state = await appStore.regeneratePlan(input.householdCode);
+      await safeEmitAnalyticsEvent(
+        appStore,
+        input.householdCode,
+        'plan_generated',
+        { channel: state.config.channel, mealPrepMode: state.config.mealPrepMode },
+        nowMs
+      );
       sendJson(res, 200, { state });
       return;
     }
@@ -559,6 +673,13 @@ export async function handleNeatEatRequest(
         input.slotType,
         input.recipeId
       );
+      await safeEmitAnalyticsEvent(
+        appStore,
+        input.householdCode,
+        'meal_swapped',
+        { slotType: input.slotType },
+        nowMs
+      );
       sendJson(res, 200, { state });
       return;
     }
@@ -569,12 +690,30 @@ export async function handleNeatEatRequest(
       const input = validateToggleMealEatenRequest(rawBody, queryHousehold);
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'mutate_plan');
 
+      const beforeState = await appStore.getHouseholdState(input.householdCode);
+      const beforeMeal = beforeState.plan.days
+        .find((d) => d.dayIndex === input.dayIndex)
+        ?.meals.find((m) => m.slotType === input.slotType);
+
       const state = await appStore.toggleMealEaten(
         input.householdCode,
         input.dayIndex,
         input.slotType,
         input.eaten
       );
+      const afterMeal = state.plan.days
+        .find((d) => d.dayIndex === input.dayIndex)
+        ?.meals.find((m) => m.slotType === input.slotType);
+
+      if (beforeMeal && afterMeal && beforeMeal.eaten !== afterMeal.eaten) {
+        await safeEmitAnalyticsEvent(
+          appStore,
+          input.householdCode,
+          afterMeal.eaten ? 'diary_log_created' : 'diary_log_reverted',
+          { slotType: input.slotType, source: 'plan' },
+          nowMs
+        );
+      }
       sendJson(res, 200, { state });
       return;
     }
@@ -606,6 +745,13 @@ export async function handleNeatEatRequest(
         state.pantryIds,
         state.config.channel,
         state.customRecipes
+      );
+      await safeEmitAnalyticsEvent(
+        appStore,
+        input.householdCode,
+        'pantry_updated',
+        { itemCount: state.pantryIds.length },
+        nowMs
       );
       sendJson(res, 200, { state, pantryMatches });
       return;
@@ -658,6 +804,13 @@ export async function handleNeatEatRequest(
         fatG: input.fatG,
         source: input.source,
       });
+      await safeEmitAnalyticsEvent(
+        appStore,
+        input.householdCode,
+        'diary_log_created',
+        { slotType: input.slotType, source: input.source },
+        nowMs
+      );
       sendJson(res, 200, { state });
       return;
     }
@@ -669,6 +822,13 @@ export async function handleNeatEatRequest(
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'mutate_diary');
 
       const state = await appStore.deleteFoodLog(input.householdCode, input.logId);
+      await safeEmitAnalyticsEvent(
+        appStore,
+        input.householdCode,
+        'diary_log_reverted',
+        {},
+        nowMs
+      );
       sendJson(res, 200, { state });
       return;
     }
