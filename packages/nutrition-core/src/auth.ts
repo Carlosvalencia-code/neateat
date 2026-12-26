@@ -7,11 +7,13 @@ export type HouseholdAction =
   | 'onboarding'
   | 'mutate_plan'
   | 'mutate_grocery'
+  | 'export_grocery'
   | 'mutate_pantry'
   | 'import_recipe'
   | 'mutate_diary'
   | 'create_invite'
-  | 'reset_household';
+  | 'reset_household'
+  | 'delete_household';
 
 export interface SessionActor {
   actorId: string;
@@ -42,7 +44,11 @@ export const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 días
 export const INVITE_TTL_SECONDS = 24 * 60 * 60; // 24 horas
 export const MIN_SESSION_SECRET_LENGTH = 32;
 
-const OWNER_ONLY_ACTIONS = new Set<HouseholdAction>(['reset_household', 'create_invite']);
+const OWNER_ONLY_ACTIONS = new Set<HouseholdAction>([
+  'reset_household',
+  'create_invite',
+  'delete_household',
+]);
 const ACTOR_ID_REGEX = /^act_[a-f0-9]{24}$/;
 const CSRF_TOKEN_REGEX = /^[A-Za-z0-9_-]{32,64}$/;
 

@@ -2,23 +2,31 @@ import { getChannelPriceFactor } from './calculator.ts';
 import { INGREDIENT_BY_ID, PERUVIAN_INGREDIENTS, PERUVIAN_RECIPES } from './catalog.ts';
 import type { MealSlotType, PantryMatch, Recipe, RecipeIngredient, ShoppingChannel } from './types.ts';
 
-export function detectIngredientsFromText(rawText: string): string[] {
-  const normalized = rawText
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeForMatch(value: string): string {
+  return value
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
+}
 
+export function detectIngredientsFromText(rawText: string): string[] {
+  const normalized = normalizeForMatch(rawText);
   const found = new Set<string>();
 
   for (const item of PERUVIAN_INGREDIENTS) {
-    const terms = [item.name, ...item.aliases].map((t) =>
-      t
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-    );
+    const terms = [item.name, ...item.aliases].map(normalizeForMatch);
 
-    if (terms.some((term) => term.length >= 3 && normalized.includes(term))) {
+    if (
+      terms.some((term) => {
+        if (term.length < 3) return false;
+        const pattern = new RegExp(`(^|[^a-z0-9])${escapeRegex(term)}([^a-z0-9]|$)`);
+        return pattern.test(normalized);
+      })
+    ) {
       found.add(item.id);
     }
   }
@@ -109,20 +117,13 @@ export function parseImportedRecipe(input: {
     });
   }
 
-  if (ingredients.length === 0) {
-    ingredients.push({
-      ingredientId: 'pollo_pechuga',
-      grams: 130,
-      householdMeasure: '1 porción principal',
-    });
-  }
-
   const steps = input.rawStepsText
     .split(/\r?\n/)
     .map((s) => s.replace(/^\d+[\).\-\s]+/, '').trim())
     .filter(Boolean);
 
-  const estimatedKcal = Math.max(240, Math.min(720, 140 + ingredients.length * 95));
+  const ingredientCountForEstimate = Math.max(1, ingredients.length);
+  const estimatedKcal = Math.max(240, Math.min(720, 140 + ingredientCountForEstimate * 95));
   const estimatedProtein = Math.round((estimatedKcal * 0.26) / 4);
   const estimatedCarbs = Math.round((estimatedKcal * 0.44) / 4);
   const estimatedFat = Math.round((estimatedKcal * 0.3) / 9);
@@ -133,8 +134,10 @@ export function parseImportedRecipe(input: {
     slotTypes: input.slotTypes && input.slotTypes.length > 0 ? input.slotTypes : ['almuerzo'],
     cuisineTag: 'Receta Propia',
     description: input.sourceUrl
-      ? `Importada desde ${input.sourceUrl}`
-      : 'Receta agregada al recetario personal.',
+      ? `Importada desde ${input.sourceUrl} (macros estimados referenciales).`
+      : ingredients.length === 0
+        ? 'Receta agregada al recetario personal sin ingredientes reconocidos (macros referenciales).'
+        : 'Receta agregada al recetario personal (macros estimados referenciales).',
     prepMin: 10,
     cookMin: 15,
     appliancesRequired: ['cocina_gas'],

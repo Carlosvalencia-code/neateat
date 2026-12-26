@@ -10,6 +10,7 @@ import {
   PERUVIAN_RECIPES,
   recalculateWeeklyTotals,
   swapMealInPlan,
+  type AnalyticsEventRecord,
   type DailyFoodLogEntry,
   type GrocerySummary,
   type HouseholdConfig,
@@ -65,6 +66,9 @@ export interface INeatEatStore {
   createInviteRecord(invite: HouseholdInviteRecord): Promise<void>;
   consumeInviteAtomically(tokenHash: string, actorId: string, nowIso: string): Promise<HouseholdMembership | null>;
   revokeInvite(tokenHash: string, householdCode: string, nowIso: string): Promise<void>;
+  deleteHousehold(rawCode: string): Promise<{ deleted: boolean; alreadyDeleted: boolean }>;
+  recordAnalyticsEvent(event: AnalyticsEventRecord): Promise<void>;
+  listAnalyticsEvents(pseudonymousId?: string): Promise<AnalyticsEventRecord[]>;
 }
 
 /**
@@ -203,6 +207,15 @@ export class NeatEatPeruStore implements INeatEatStore {
         expires_at TEXT NOT NULL,
         used_at TEXT,
         revoked_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS analytics_events (
+        id TEXT PRIMARY KEY,
+        pseudonymous_id TEXT NOT NULL,
+        event_name TEXT NOT NULL,
+        local_date_iso TEXT NOT NULL,
+        metadata_json TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
     `);
@@ -378,6 +391,11 @@ export class NeatEatPeruStore implements INeatEatStore {
       throw new Error('Receta no encontrada en el catálogo');
     }
 
+    const code = current.config.householdCode;
+    const prevMeal = current.plan.days
+      .find((d) => d.dayIndex === dayIndex)
+      ?.meals.find((m) => m.slotType === slotType);
+
     const updatedPlan = swapMealInPlan(
       current.plan,
       dayIndex,
@@ -388,13 +406,22 @@ export class NeatEatPeruStore implements INeatEatStore {
     );
 
     this.saveHouseholdRaw(
-      current.config.householdCode,
+      code,
       current.config,
       updatedPlan,
       current.pantryIds,
       current.checkedGroceryIds
     );
-    return this.getHouseholdState(current.config.householdCode);
+
+    // TASK-004B: si la comida reemplazada estaba marcada como consumida, revertir su log previo.
+    if (prevMeal?.eaten) {
+      const targetLogId = prevMeal.eatenLogId || buildPlanMealLogId(code, dayIndex, slotType);
+      this.db
+        .prepare('DELETE FROM daily_food_logs WHERE id = ? AND household_code = ?')
+        .run(targetLogId, code);
+    }
+
+    return this.getHouseholdState(code);
   }
 
   public async toggleMealEaten(
@@ -691,6 +718,72 @@ export class NeatEatPeruStore implements INeatEatStore {
       )
       .run(nowIso, tokenHash, normalizeCode(householdCode));
   }
+
+  public async deleteHousehold(rawCode: string): Promise<{ deleted: boolean; alreadyDeleted: boolean }> {
+    const code = normalizeCode(rawCode);
+    const existing = this.db
+      .prepare('SELECT household_code FROM households WHERE household_code = ?')
+      .get(code) as { household_code: string } | undefined;
+
+    this.db.prepare('DELETE FROM daily_food_logs WHERE household_code = ?').run(code);
+    this.db.prepare('DELETE FROM custom_recipes WHERE household_code = ?').run(code);
+    this.db.prepare('DELETE FROM household_invites WHERE household_code = ?').run(code);
+    this.db.prepare('DELETE FROM household_members WHERE household_code = ?').run(code);
+    this.db.prepare('DELETE FROM households WHERE household_code = ?').run(code);
+
+    return existing
+      ? { deleted: true, alreadyDeleted: false }
+      : { deleted: false, alreadyDeleted: true };
+  }
+
+  public async recordAnalyticsEvent(event: AnalyticsEventRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO analytics_events
+        (id, pseudonymous_id, event_name, local_date_iso, metadata_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        event.id,
+        event.pseudonymousId,
+        event.eventName,
+        event.localDateIso,
+        JSON.stringify(event.metadata),
+        event.createdAt
+      );
+  }
+
+  public async listAnalyticsEvents(pseudonymousId?: string): Promise<AnalyticsEventRecord[]> {
+    const rows = (
+      pseudonymousId
+        ? this.db
+            .prepare(
+              'SELECT id, pseudonymous_id, event_name, local_date_iso, metadata_json, created_at FROM analytics_events WHERE pseudonymous_id = ? ORDER BY created_at ASC'
+            )
+            .all(pseudonymousId)
+        : this.db
+            .prepare(
+              'SELECT id, pseudonymous_id, event_name, local_date_iso, metadata_json, created_at FROM analytics_events ORDER BY created_at ASC'
+            )
+            .all()
+    ) as Array<{
+      id: string;
+      pseudonymous_id: string;
+      event_name: AnalyticsEventRecord['eventName'];
+      local_date_iso: string;
+      metadata_json: string;
+      created_at: string;
+    }>;
+
+    return rows.map((r) => ({
+      id: r.id,
+      pseudonymousId: r.pseudonymous_id,
+      eventName: r.event_name,
+      localDateIso: r.local_date_iso,
+      metadata: JSON.parse(r.metadata_json) as AnalyticsEventRecord['metadata'],
+      createdAt: r.created_at,
+    }));
+  }
 }
 
 interface SupabaseHouseholdRow {
@@ -915,6 +1008,11 @@ export class SupabaseStore implements INeatEatStore {
       throw new Error('Receta no encontrada en el catálogo');
     }
 
+    const code = current.config.householdCode;
+    const prevMeal = current.plan.days
+      .find((d) => d.dayIndex === dayIndex)
+      ?.meals.find((m) => m.slotType === slotType);
+
     const updatedPlan = swapMealInPlan(
       current.plan,
       dayIndex,
@@ -925,13 +1023,23 @@ export class SupabaseStore implements INeatEatStore {
     );
 
     await this.saveHouseholdRaw(
-      current.config.householdCode,
+      code,
       current.config,
       updatedPlan,
       current.pantryIds,
       current.checkedGroceryIds
     );
-    return this.getHouseholdState(current.config.householdCode);
+
+    // TASK-004B: si la comida reemplazada estaba marcada como consumida, revertir su log previo.
+    if (prevMeal?.eaten) {
+      const targetLogId = prevMeal.eatenLogId || buildPlanMealLogId(code, dayIndex, slotType);
+      await this.rest(
+        `daily_food_logs?id=eq.${encodeURIComponent(targetLogId)}&household_code=eq.${encodeURIComponent(code)}`,
+        { method: 'DELETE' }
+      );
+    }
+
+    return this.getHouseholdState(code);
   }
 
   public async toggleMealEaten(
@@ -1211,5 +1319,61 @@ export class SupabaseStore implements INeatEatStore {
         body: { revoked_at: nowIso },
       }
     );
+  }
+
+  public async deleteHousehold(rawCode: string): Promise<{ deleted: boolean; alreadyDeleted: boolean }> {
+    const code = normalizeCode(rawCode);
+    const existing = await this.rest<Array<{ household_code: string }>>(
+      `households?household_code=eq.${encodeURIComponent(code)}&select=household_code&limit=1`
+    );
+    await this.rest(`daily_food_logs?household_code=eq.${encodeURIComponent(code)}`, { method: 'DELETE' });
+    await this.rest(`custom_recipes?household_code=eq.${encodeURIComponent(code)}`, { method: 'DELETE' });
+    await this.rest(`household_invites?household_code=eq.${encodeURIComponent(code)}`, { method: 'DELETE' });
+    await this.rest(`household_members?household_code=eq.${encodeURIComponent(code)}`, { method: 'DELETE' });
+    await this.rest(`households?household_code=eq.${encodeURIComponent(code)}`, { method: 'DELETE' });
+
+    return existing && existing.length > 0
+      ? { deleted: true, alreadyDeleted: false }
+      : { deleted: false, alreadyDeleted: true };
+  }
+
+  public async recordAnalyticsEvent(event: AnalyticsEventRecord): Promise<void> {
+    await this.rest('analytics_events', {
+      method: 'POST',
+      prefer: 'return=minimal',
+      body: {
+        id: event.id,
+        pseudonymous_id: event.pseudonymousId,
+        event_name: event.eventName,
+        local_date_iso: event.localDateIso,
+        metadata_json: event.metadata,
+        created_at: event.createdAt,
+      },
+    });
+  }
+
+  public async listAnalyticsEvents(pseudonymousId?: string): Promise<AnalyticsEventRecord[]> {
+    const query = pseudonymousId
+      ? `analytics_events?pseudonymous_id=eq.${encodeURIComponent(pseudonymousId)}&select=*&order=created_at.asc`
+      : 'analytics_events?select=*&order=created_at.asc';
+    const rows = await this.rest<
+      Array<{
+        id: string;
+        pseudonymous_id: string;
+        event_name: AnalyticsEventRecord['eventName'];
+        local_date_iso: string;
+        metadata_json: AnalyticsEventRecord['metadata'];
+        created_at: string;
+      }>
+    >(query);
+
+    return (rows ?? []).map((r) => ({
+      id: r.id,
+      pseudonymousId: r.pseudonymous_id,
+      eventName: r.event_name,
+      localDateIso: r.local_date_iso,
+      metadata: r.metadata_json ?? {},
+      createdAt: r.created_at,
+    }));
   }
 }

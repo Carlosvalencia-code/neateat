@@ -6,6 +6,7 @@ import {
   buildPlanMealLogId,
   calculateMacroTargets,
   DEFAULT_TIME_ZONE,
+  derivePseudonymousId,
   detectIngredientsFromText,
   generateWeeklyMealPlan,
   getLocalDate,
@@ -168,5 +169,45 @@ describe('NeatEat Perú Motor Nutricional (@neateat-peru/nutrition-core)', () =>
     // Identidad estable de registro planificado
     assert.equal(buildPlanMealLogId(' usr-01 ', 0, 'almuerzo'), 'plan_USR-01_d0_almuerzo');
     assert.throws(() => getLocalDate(new Date('invalid')));
+  });
+
+  it('Test 7: Bloque 1 — Detección sin falsos positivos, sin fallback pollo, conciliación grocery y salt inyectable', () => {
+    // Frontera de palabra evita que "res" coincida dentro de "fresa" o "tres"
+    const noFalsePos = detectIngredientsFromText('Comí tres fresa y ensalada verde');
+    assert.ok(!noFalsePos.includes('res_lomo'));
+    assert.ok(noFalsePos.includes('papaya_arandanos'));
+
+    // Importación sin ingredientes reconocidos no inventa pollo_pechuga
+    const emptyImp = parseImportedRecipe({
+      title: 'Infusión casera',
+      rawIngredientsText: 'agua caliente y hierbaluisa',
+      rawStepsText: 'Hervir y servir.',
+    });
+    assert.equal(emptyImp.ingredients.length, 0);
+    assert.ok(emptyImp.description.includes('referenciales'));
+
+    // Conciliación de costo y ahorro de despensa visible en WhatsApp
+    const huevo = INGREDIENT_BY_ID.get('huevo')!;
+    const normHuevos = normalizePurchaseQuantity(55 * 7, huevo); // 7 huevos -> redondea a 9 unid (0.6 jaba)
+    assert.equal(normHuevos.displayQuantity, '9 unid');
+    assert.equal(normHuevos.unitsToBuy, 0.6);
+
+    const cfg = sampleConfig({ weeklyBudgetPen: 250, channel: 'mercado' });
+    const plan = generateWeeklyMealPlan(cfg, [], ['arroz']);
+    const grocery = buildConsolidatedGroceryList(plan, 'mercado', ['arroz']);
+    assert.equal(grocery.plannedCostPen, plan.totalEstimatedCostPen);
+    assert.equal(
+      grocery.roundingDeltaPen,
+      Number((grocery.totalEstimatedPen - (grocery.plannedCostPen ?? 0)).toFixed(2))
+    );
+    if (grocery.pantrySavingsPen > 0) {
+      assert.ok(grocery.whatsappText.includes('Ahorro por despensa'));
+    }
+
+    // Salt inyectable en seudonimización
+    const idA = derivePseudonymousId('USR-01', 'salt-alpha');
+    const idB = derivePseudonymousId('USR-01', 'salt-beta');
+    assert.notEqual(idA, idB);
+    assert.ok(idA.startsWith('ps_'));
   });
 });
