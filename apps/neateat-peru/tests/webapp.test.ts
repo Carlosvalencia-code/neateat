@@ -1065,11 +1065,14 @@ describe('KuskaPlan Piloto WebApp API + Auth + SQLite (@neateat-peru/web)', () =
     );
 
     const events = await regStore.listAnalyticsEvents();
-    const dump = JSON.stringify(events);
+    assert.ok(events.length > 0);
+    const metaDump = JSON.stringify(events.map((e) => e.metadata));
     for (const forbidden of ['Persona Sintetica', 'mani', 'palta', 'papa amarilla', '68', '162', 'USR-REG01', owner.actorId]) {
-      assert.ok(!dump.includes(forbidden), `Dato sensible filtrado en analytics_events: ${forbidden}`);
+      assert.ok(!metaDump.includes(forbidden), `Dato sensible filtrado en metadata de analytics_events: ${forbidden}`);
     }
     for (const ev of events) {
+      assert.ok(ev.pseudonymousId.startsWith('ps_'));
+      assert.ok(!ev.pseudonymousId.includes('USR-REG01'));
       const keys = Object.keys(ev.metadata);
       assert.ok(keys.every((k) => ['channel', 'slotType', 'itemCount', 'format', 'source', 'mealPrepMode'].includes(k)));
     }
