@@ -3,16 +3,19 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createNeatEatAppServer, handleNeatEatRequest, type ServerRuntimeOptions } from '../src/server.ts';
+import { createNeatEatAppServer, getDefaultStore, handleNeatEatRequest, type ServerRuntimeOptions } from '../src/server.ts';
 import { NeatEatPeruStore } from '../src/storage.ts';
 import { renderWebAppHtml } from '../src/ui.ts';
 import {
   authorizeHouseholdAction,
+  buildSessionCookieHeader,
   createSessionActor,
   encodeSessionCookieValue,
+  evaluateEffectivePlanTier,
   hashInviteToken,
   HTTP_LIMITS,
   isInviteUsable,
+  StoreConfigError,
   verifySessionCookieValue,
 } from '../../../packages/nutrition-core/src/index.ts';
 
@@ -1017,12 +1020,383 @@ describe('KuskaPlan Piloto WebApp API + Auth + SQLite (@neateat-peru/web)', () =
     assert.equal(swappedMeal?.eatenLogId, undefined);
   });
 
-  it('Test 12: Regresión P0 — Aviso legal post-hidratación y cero PII/macros/texto libre en analytics_events', async () => {
+  it('Test 12: v3 — StoreConfigError explícito, modo visitante sessionStorage, consentimiento separado y suscripción manual Yape/Plin', async () => {
+    // 1. getDefaultStore falla explícitamente sin credenciales en VERCEL (sin fallback :memory: silencioso)
+    const prevVercel = process.env.VERCEL;
+    const prevSupaUrl = process.env.SUPABASE_URL;
+    const prevSupaKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    try {
+      process.env.VERCEL = '1';
+      delete process.env.SUPABASE_URL;
+      delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      assert.throws(() => getDefaultStore(), StoreConfigError);
+    } finally {
+      if (prevVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = prevVercel;
+      if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevSupaUrl;
+      if (prevSupaKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      else process.env.SUPABASE_SERVICE_ROLE_KEY = prevSupaKey;
+    }
+
+    // 2. Catálogo público de solo lectura disponible para modo visitante efímero
+    const v3Store = new NeatEatPeruStore(':memory:');
+    const pubCat = await invokeHandlerWithPreParsedBody('GET', '/api/public/catalog', undefined, { host: 'localhost' }, v3Store);
+    assert.equal(pubCat.statusCode, 200);
+    assert.ok(Array.isArray((pubCat.json.catalog as { ingredients: unknown[] }).ingredients));
+    assert.ok(Array.isArray(pubCat.json.plans));
+
+    // 3. Consentimiento separado de analytics_events (requiere sesión + CSRF + términos)
+    const owner = createSessionActor();
+    await v3Store.ensureHouseholdWithOwner('USR-V3H01', owner.actorId);
+    const other = createSessionActor();
+    await v3Store.ensureHouseholdWithOwner('USR-V3H02', other.actorId);
+    const opts: ServerRuntimeOptions = { sessionSecret: TEST_SESSION_SECRET, secureCookies: false };
+    const mkHeaders = (actor: ReturnType<typeof createSessionActor>) => ({
+      host: 'localhost',
+      'content-type': 'application/json',
+      cookie: `kp_session=${encodeSessionCookieValue(actor, TEST_SESSION_SECRET)}`,
+      'x-csrf-token': actor.csrfToken,
+    });
+
+    const rejectNoTerms = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/account/consent',
+      { householdCode: 'USR-V3H01', termsPrivacyAccepted: false },
+      mkHeaders(owner),
+      v3Store,
+      opts
+    );
+    assert.equal(rejectNoTerms.statusCode, 400);
+    assert.equal(rejectNoTerms.json.code, 'TERMS_CONSENT_REQUIRED');
+
+    const okConsent = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/account/consent',
+      { householdCode: 'USR-V3H01', termsPrivacyAccepted: true },
+      mkHeaders(owner),
+      v3Store,
+      opts
+    );
+    assert.equal(okConsent.statusCode, 200);
+    assert.equal(okConsent.json.saved, true);
+    assert.equal(okConsent.json.marketingOptIn, false);
+
+    // Ningún correo debe aparecer en analytics_events
+    const analytics = await v3Store.listAnalyticsEvents();
+    assert.ok(!JSON.stringify(analytics).includes('@'));
+
+    // 4. Suscripción manual Yape/Plin: solo lectura con ownership y degradación automática a free
+    const otherSub = await invokeHandlerWithPreParsedBody(
+      'GET',
+      '/api/account/subscription?household=USR-V3H01',
+      undefined,
+      mkHeaders(other),
+      v3Store,
+      opts
+    );
+    assert.equal(otherSub.statusCode, 403);
+
+    const defaultSub = await invokeHandlerWithPreParsedBody(
+      'GET',
+      '/api/account/subscription?household=USR-V3H01',
+      undefined,
+      mkHeaders(owner),
+      v3Store,
+      opts
+    );
+    assert.equal(defaultSub.statusCode, 200);
+    assert.equal(defaultSub.json.effectivePlanTier, 'free');
+    assert.equal((defaultSub.json.subscription as { billingMode: string }).billingMode, 'manual_yape_plin');
+
+    await v3Store.upsertHouseholdSubscription({
+      householdCode: 'USR-V3H01',
+      planTier: 'plus_hogar',
+      billingMode: 'manual_yape_plin',
+      status: 'active',
+      periodEnd: '2026-01-01T00:00:00Z',
+      updatedAt: '2025-12-01T00:00:00Z',
+    });
+    const expiredSub = await v3Store.getHouseholdSubscription('USR-V3H01');
+    assert.equal(evaluateEffectivePlanTier(expiredSub, Date.parse('2026-12-27T00:00:00Z')), 'free');
+    assert.equal(
+      evaluateEffectivePlanTier({ ...expiredSub, status: 'grace' }, Date.parse('2026-12-27T00:00:00Z')),
+      'plus_hogar'
+    );
+
+    // 5. Borrado del hogar limpia también consentimientos y suscripción
+    const delResult = await v3Store.deleteHousehold('USR-V3H01');
+    assert.equal(delResult.deleted, true);
+    assert.equal(await v3Store.getHouseholdConsent('USR-V3H01', owner.actorId), null);
+
+    // 6. UI embebida conserva onboarding móvil e incluye footer legal, sessionStorage y solo caja de términos
     const html = renderWebAppHtml();
-    assert.ok(html.includes('id="legalNoticeFooter"'));
+    assert.ok(html.includes('kuskaplan:v3:guest_draft'));
+    assert.ok(html.includes('consentTermsCheckbox'));
+    assert.ok(!html.includes('consentEmailInput'));
+    assert.ok(!html.includes('consentMarketingCheckbox'));
     assert.ok(html.includes('Ley N° 29733'));
-    assert.ok(html.includes('referenciales'));
+    assert.ok(html.includes('Aviso no clínico'));
+    assert.ok(html.includes('wWeight') && html.includes('wHeight') && html.includes('wAllergiesWrap'));
+    assert.ok(html.includes('res.status === 401 && !retried'));
+
+    // 7. Cookie Partitioned en SameSite=None para iframe HTTPS preview; producción sigue estrictamente SameSite=Lax + solo cookie
+    const laxCookie = buildSessionCookieHeader('abc', { secure: true });
+    assert.ok(laxCookie.includes('SameSite=Lax') && laxCookie.includes('Secure') && !laxCookie.includes('Partitioned'));
+    const noneCookie = buildSessionCookieHeader('abc', { secure: true, sameSite: 'None' });
+    assert.ok(noneCookie.includes('SameSite=None') && noneCookie.includes('Secure') && noneCookie.includes('Partitioned'));
+
+    const proxyStore = new NeatEatPeruStore(':memory:');
+    const proxyHeaders = {
+      host: '127.0.0.1:3000',
+      'x-forwarded-host': 'preview.example.run.app',
+      'x-forwarded-proto': 'https',
+      origin: 'https://preview.example.run.app',
+      'content-type': 'application/json',
+    };
+    const proxySession = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/auth/session',
+      {},
+      proxyHeaders,
+      proxyStore,
+      { sessionSecret: TEST_SESSION_SECRET, isProduction: false }
+    );
+    assert.equal(proxySession.statusCode, 200);
+    assert.ok(proxySession.setCookie?.includes('SameSite=None'));
+    assert.ok(proxySession.setCookie?.includes('Secure'));
+    assert.ok(proxySession.setCookie?.includes('Partitioned'));
+    const previewToken = String(proxySession.json.previewSessionToken || '');
+    assert.ok(previewToken.length > 20);
+
+    // En non-prod preview, Authorization: Bearer + CSRF funciona aunque el navegador bloquee cookies de terceros
+    const bearerConsent = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/account/consent',
+      { householdCode: proxySession.json.householdCode, termsPrivacyAccepted: true },
+      {
+        ...proxyHeaders,
+        authorization: `Bearer ${previewToken}`,
+        'x-csrf-token': String(proxySession.json.csrfToken),
+      },
+      proxyStore,
+      { sessionSecret: TEST_SESSION_SECRET, isProduction: false }
+    );
+    assert.equal(bearerConsent.statusCode, 200);
+
+    // En producción, NO expone previewSessionToken y NO acepta Authorization: Bearer en lugar de cookie HttpOnly
+    const prodSession = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/auth/session',
+      {},
+      proxyHeaders,
+      proxyStore,
+      { sessionSecret: TEST_SESSION_SECRET, isProduction: true }
+    );
+    assert.equal(prodSession.statusCode, 200);
+    assert.ok(prodSession.setCookie?.includes('SameSite=Lax'));
+    assert.ok(!prodSession.setCookie?.includes('Partitioned'));
+    assert.equal(prodSession.json.previewSessionToken, undefined);
+
+    const prodBearerRejected = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/account/consent',
+      { householdCode: proxySession.json.householdCode, termsPrivacyAccepted: true },
+      {
+        ...proxyHeaders,
+        authorization: `Bearer ${previewToken}`,
+        'x-csrf-token': String(proxySession.json.csrfToken),
+      },
+      proxyStore,
+      { sessionSecret: TEST_SESSION_SECRET, isProduction: true }
+    );
+    assert.equal(prodBearerRejected.statusCode, 401);
+
+    // Origen cruzado no autorizado sigue bloqueado
+    const evilOriginRes = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/auth/session',
+      {},
+      { ...proxyHeaders, origin: 'https://evil.example' },
+      proxyStore,
+      { sessionSecret: TEST_SESSION_SECRET, isProduction: false }
+    );
+    assert.equal(evilOriginRes.statusCode, 400);
+    assert.equal(evilOriginRes.json.code, 'ORIGIN_FORBIDDEN');
+  });
+
+  it('Test 13: v3 — Registro rápido e ingreso con correo + scrypt preservando el plan del hogar', async () => {
+    const accStore = new NeatEatPeruStore(':memory:');
+    const opts: ServerRuntimeOptions = { sessionSecret: TEST_SESSION_SECRET, secureCookies: false };
+
+    // 1. Sesión visitante que crea su plan primero
+    const guestSession = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/auth/session',
+      {},
+      { host: 'localhost', 'content-type': 'application/json' },
+      accStore,
+      opts
+    );
+    assert.equal(guestSession.statusCode, 200);
+    const guestCookie = String(guestSession.setCookie || '').split(';')[0];
+    const guestHousehold = String(guestSession.json.householdCode);
+    const guestCsrf = String(guestSession.json.csrfToken);
+
+    const onboardRes = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/onboarding',
+      {
+        householdCode: guestHousehold,
+        profile: {
+          name: 'Ana',
+          sex: 'F',
+          age: 29,
+          weightKg: 62,
+          heightCm: 164,
+          activityLevel: 'moderado',
+          goal: 'mantener',
+        },
+        activeMealSlots: ['desayuno', 'almuerzo', 'cena'],
+        dietStyle: 'balanceada',
+        mealPrepMode: false,
+        allergies: [],
+        forbiddenFoodsCustom: [],
+        dislikedIngredients: [],
+        appliances: ['cocina_gas', 'sarten'],
+        pantryIds: [],
+        pantryScanText: '',
+        channel: 'mercado',
+        weeklyBudgetPen: 180,
+        adults: 1,
+        children: 0,
+      },
+      {
+        host: 'localhost',
+        'content-type': 'application/json',
+        cookie: guestCookie,
+        'x-csrf-token': guestCsrf,
+      },
+      accStore,
+      opts
+    );
+    assert.equal(onboardRes.statusCode, 200);
+
+    // 2. Validaciones: términos obligatorios y contraseña >= 8
+    const noTerms = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/account/register',
+      { email: 'ana@ejemplo.pe', password: 'password123', termsPrivacyAccepted: false },
+      { host: 'localhost', 'content-type': 'application/json', cookie: guestCookie },
+      accStore,
+      opts
+    );
+    assert.equal(noTerms.statusCode, 400);
+    assert.equal(noTerms.json.code, 'TERMS_CONSENT_REQUIRED');
+
+    const shortPw = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/account/register',
+      { email: 'ana@ejemplo.pe', password: '123', termsPrivacyAccepted: true },
+      { host: 'localhost', 'content-type': 'application/json', cookie: guestCookie },
+      accStore,
+      opts
+    );
+    assert.equal(shortPw.statusCode, 400);
+    assert.equal(shortPw.json.code, 'INVALID_PASSWORD');
+
+    // 3. Registro exitoso preserva el hogar y plan del visitante sin exponer passwordHash
+    const regRes = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/account/register',
+      { email: 'Ana@Ejemplo.pe', password: 'miPasswordSegura9', termsPrivacyAccepted: true },
+      { host: 'localhost', 'content-type': 'application/json', cookie: guestCookie },
+      accStore,
+      opts
+    );
+    assert.equal(regRes.statusCode, 201);
+    assert.equal(regRes.json.householdCode, guestHousehold);
+    assert.ok(!JSON.stringify(regRes.json).includes('passwordHash'));
+    assert.ok(!JSON.stringify(regRes.json).includes('scrypt$'));
+    assert.equal((regRes.json.account as { email: string }).email, 'ana@ejemplo.pe');
+
+    // Nunca filtrar correo ni clave en analytics_events
+    const eventsJson = JSON.stringify(await accStore.listAnalyticsEvents());
+    assert.ok(!eventsJson.includes('ana@ejemplo.pe'));
+    assert.ok(!eventsJson.includes('miPasswordSegura9'));
+
+    // 4. Correo duplicado rechazado con 409
+    const dupRes = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/account/register',
+      { email: 'ana@ejemplo.pe', password: 'otraPassword99', termsPrivacyAccepted: true },
+      { host: 'localhost', 'content-type': 'application/json' },
+      accStore,
+      opts
+    );
+    assert.equal(dupRes.statusCode, 409);
+    assert.equal(dupRes.json.code, 'EMAIL_ALREADY_EXISTS');
+
+    // 5. Login con clave incorrecta -> 401 genérico
+    const badLogin = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/account/login',
+      { email: 'ana@ejemplo.pe', password: 'claveIncorrecta' },
+      { host: 'localhost', 'content-type': 'application/json' },
+      accStore,
+      opts
+    );
+    assert.equal(badLogin.statusCode, 401);
+    assert.equal(badLogin.json.code, 'INVALID_CREDENTIALS');
+
+    // 6. Login correcto recupera el hogar y rota el csrfToken
+    const okLogin = await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/account/login',
+      { email: 'ana@ejemplo.pe', password: 'miPasswordSegura9' },
+      { host: 'localhost', 'content-type': 'application/json' },
+      accStore,
+      opts
+    );
+    assert.equal(okLogin.statusCode, 200);
+    assert.equal(okLogin.json.householdCode, guestHousehold);
+    assert.notEqual(okLogin.json.csrfToken, guestCsrf);
+    const loginCookie = String(okLogin.setCookie || '').split(';')[0];
+
+    const meRes = await invokeHandlerWithPreParsedBody(
+      'GET',
+      '/api/account/me',
+      undefined,
+      { host: 'localhost', cookie: loginCookie },
+      accStore,
+      opts
+    );
+    assert.equal(meRes.statusCode, 200);
+    assert.equal(meRes.json.authenticated, true);
+    assert.equal((meRes.json.account as { email: string }).email, 'ana@ejemplo.pe');
+
+    // 7. Borrar el hogar elimina también la cuenta asociada
+    await accStore.deleteHousehold(guestHousehold);
+    assert.equal(await accStore.getUserAccountByEmail('ana@ejemplo.pe'), null);
+
+    // 8. UI incluye acceso rápido a cuenta (Ingresar / Crear cuenta)
+    const html = renderWebAppHtml();
+    assert.ok(html.includes('btnOpenAccountModal'));
+    assert.ok(html.includes('authEmailInput'));
+    assert.ok(html.includes('authPasswordInput'));
+    assert.ok(html.includes('authTermsCheckbox'));
+    assert.ok(!html.includes('consentEmailInput'));
+    assert.ok(!html.includes('consentMarketingCheckbox'));
+  });
+
+  it('Test 14: Regresión P0 — Aviso legal post-hidratación, cero PII/macros/texto libre en analytics_events y X-Forwarded-Host hardening en producción', async () => {
+    const html = renderWebAppHtml();
+    assert.ok(html.includes('id="legalFooterHost"'));
+    assert.ok(html.includes('mountLegalFooter()'));
+    assert.ok(html.includes('Aviso no clínico'));
+    assert.ok(html.includes('Ley N° 29733'));
     assert.ok(html.includes('/api/households/delete'));
+    assert.ok(html.includes('referenciales'));
 
     const regStore = new NeatEatPeruStore(':memory:');
     const owner = createSessionActor();
@@ -1075,6 +1449,33 @@ describe('KuskaPlan Piloto WebApp API + Auth + SQLite (@neateat-peru/web)', () =
       assert.ok(!ev.pseudonymousId.includes('USR-REG01'));
       const keys = Object.keys(ev.metadata);
       assert.ok(keys.every((k) => ['channel', 'slotType', 'itemCount', 'format', 'source', 'mealPrepMode'].includes(k)));
+    }
+
+    // En producción: X-Frame-Options: SAMEORIGIN activo y X-Forwarded-Host arbitrario no habilita Origin ajeno.
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const spoofRes = await invokeHandlerWithPreParsedBody(
+        'POST',
+        '/api/auth/session',
+        {},
+        {
+          host: 'neateat-peru.vercel.app',
+          'x-forwarded-host': 'evil.example',
+          origin: 'https://evil.example',
+          'content-type': 'application/json',
+        },
+        regStore,
+        { sessionSecret: TEST_SESSION_SECRET, secureCookies: true }
+      );
+      assert.equal(spoofRes.statusCode, 400);
+      assert.equal(spoofRes.json.code, 'ORIGIN_FORBIDDEN');
+    } finally {
+      if (prevNodeEnv === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = prevNodeEnv;
+      }
     }
   });
 });

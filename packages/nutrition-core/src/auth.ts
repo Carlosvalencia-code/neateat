@@ -196,24 +196,35 @@ export function parseCookieHeader(headerValue: string | undefined): Record<strin
 
 export function buildSessionCookieHeader(
   value: string,
-  options: { secure: boolean; maxAgeSeconds?: number }
+  options: { secure: boolean; maxAgeSeconds?: number; sameSite?: 'Lax' | 'None' }
 ): string {
   const maxAge = options.maxAgeSeconds ?? SESSION_TTL_SECONDS;
+  const sameSite = options.sameSite ?? 'Lax';
   const parts = [
     `${SESSION_COOKIE_NAME}=${value}`,
     'HttpOnly',
-    'SameSite=Lax',
+    `SameSite=${sameSite}`,
     'Path=/',
     `Max-Age=${maxAge}`,
   ];
-  if (options.secure) {
+  if (options.secure || sameSite === 'None') {
     parts.push('Secure');
+  }
+  if (sameSite === 'None') {
+    parts.push('Partitioned');
   }
   return parts.join('; ');
 }
 
-export function buildClearSessionCookieHeader(options: { secure: boolean }): string {
-  return buildSessionCookieHeader('', { secure: options.secure, maxAgeSeconds: 0 });
+export function buildClearSessionCookieHeader(options: {
+  secure: boolean;
+  sameSite?: 'Lax' | 'None';
+}): string {
+  return buildSessionCookieHeader('', {
+    secure: options.secure,
+    sameSite: options.sameSite,
+    maxAgeSeconds: 0,
+  });
 }
 
 export function authorizeHouseholdAction(

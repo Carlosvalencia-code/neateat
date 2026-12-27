@@ -11,14 +11,19 @@ import {
   buildAnalyticsEvent,
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
+  createCsrfToken,
   createInviteToken,
   createSessionActor,
   detectIngredientsFromText,
   encodeSessionCookieValue,
+  evaluateEffectivePlanTier,
   hashInviteToken,
+  hashPassword,
   HTTP_LIMITS,
   INVITE_TTL_SECONDS,
   isProductionRuntime,
+  LEGAL_POLICY_VERSION,
+  MANUAL_PLAN_CATALOG,
   matchRecipesByPantry,
   MIN_SESSION_SECRET_LENGTH,
   parseCookieHeader,
@@ -26,10 +31,14 @@ import {
   PERUVIAN_INGREDIENTS,
   PERUVIAN_RECIPES,
   SESSION_COOKIE_NAME,
+  SESSION_TTL_SECONDS,
+  StoreConfigError,
+  toPublicAccountSummary,
   TYPICAL_PERUVIAN_DISHES_INS,
   validateAcceptInviteRequest,
   validateAnalyticsEventRequest,
   validateBootstrapQuery,
+  validateConsentRequest,
   validateCreateSessionRequest,
   validateDeleteHouseholdRequest,
   validateDiaryDeleteRequest,
@@ -37,13 +46,16 @@ import {
   validateGroceryToggleRequest,
   validateHouseholdOnlyRequest,
   validateImportRecipeRequest,
+  validateLoginAccountRequest,
   validateOnboardingRequest,
   validatePantryUpdateRequest,
+  validateRegisterAccountRequest,
   validateResetHouseholdRequest,
   validateSwapMealRequest,
   validateToggleMealEatenRequest,
   ValidationError,
   verifyCsrfToken,
+  verifyPassword,
   verifySessionCookieValue,
   type AnalyticsEventName,
   type AnalyticsSafeMetadata,
@@ -53,16 +65,40 @@ import {
 import { NeatEatPeruStore, SupabaseStore, type INeatEatStore } from './storage.ts';
 import { renderWebAppHtml } from './ui.ts';
 
-const PORT = Number(process.env.PORT || 3010);
-const HOST = process.env.HOST || '127.0.0.1';
+const PORT = Number(process.env.PORT || 3000);
+const HOST = process.env.HOST || '0.0.0.0';
 const MAX_PAYLOAD_BYTES = HTTP_LIMITS.maxPayloadBytes;
 
 let defaultStoreInstance: INeatEatStore | null = null;
 let defaultDbKind: 'supabase' | 'sqlite' = 'sqlite';
-let defaultDbFallbackReason: string | null = null;
-let warnedMemoryFallback = false;
 let ephemeralDevSecret: string | null = null;
 let warnedEphemeralSecret = false;
+const authAttemptBuckets = new Map<string, number[]>();
+const AUTH_RATE_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_RATE_MAX_ATTEMPTS = 20;
+
+function checkAuthRateLimit(req: IncomingMessage, keySuffix: string, nowMs: number): void {
+  const forwarded = req.headers['x-forwarded-for'];
+  const rawIp = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  const ip = (rawIp || req.socket?.remoteAddress || 'unknown').split(',')[0]?.trim() || 'unknown';
+  const bucketKey = `${ip}|${keySuffix}`;
+  const cutoff = nowMs - AUTH_RATE_WINDOW_MS;
+  const recent = (authAttemptBuckets.get(bucketKey) || []).filter((ts) => ts > cutoff);
+  if (recent.length >= AUTH_RATE_MAX_ATTEMPTS) {
+    throw new ValidationError(
+      'Demasiados intentos. Espera unos minutos e intenta nuevamente.',
+      'RATE_LIMITED',
+      429
+    );
+  }
+  recent.push(nowMs);
+  authAttemptBuckets.set(bucketKey, recent);
+  if (authAttemptBuckets.size > 2000) {
+    for (const [k, list] of authAttemptBuckets.entries()) {
+      if (list.every((ts) => ts <= cutoff)) authAttemptBuckets.delete(k);
+    }
+  }
+}
 
 export interface ServerRuntimeOptions {
   sessionSecret?: string;
@@ -96,11 +132,7 @@ function resolveSessionSecret(options?: ServerRuntimeOptions): string {
   return ephemeralDevSecret;
 }
 
-export function getDefaultStore(): {
-  store: INeatEatStore;
-  dbKind: 'supabase' | 'sqlite';
-  fallbackReason?: string | null;
-} {
+export function getDefaultStore(): { store: INeatEatStore; dbKind: 'supabase' | 'sqlite' } {
   if (!defaultStoreInstance) {
     const supabaseUrl = process.env.SUPABASE_URL?.trim();
     const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
@@ -108,20 +140,9 @@ export function getDefaultStore(): {
     if (supabaseUrl && supabaseKey) {
       defaultStoreInstance = new SupabaseStore(supabaseUrl, supabaseKey);
       defaultDbKind = 'supabase';
-      defaultDbFallbackReason = null;
-    } else if (process.env.VERCEL) {
-      const missing: string[] = [];
-      if (!supabaseUrl) missing.push('SUPABASE_URL');
-      if (!supabaseKey) missing.push('SUPABASE_SERVICE_ROLE_KEY');
-      defaultDbFallbackReason = `missing_${missing.join('_and_').toLowerCase()}`;
-      if (!warnedMemoryFallback) {
-        warnedMemoryFallback = true;
-        console.warn(
-          `[AVISO DEPLOY] Persistencia degradada a SQLite en memoria (faltan variables de entorno: ${missing.join(', ')}).`
-        );
-      }
-      defaultStoreInstance = new NeatEatPeruStore(':memory:');
-      defaultDbKind = 'sqlite';
+    } else if (process.env.VERCEL || isProductionRuntime()) {
+      // V3: Degradación explícita en lugar de fallback silencioso a :memory: compartido en deploy/prod.
+      throw new StoreConfigError();
     } else {
       const __dirname = dirname(fileURLToPath(import.meta.url));
       const DATA_DIR = join(__dirname, '..', 'data');
@@ -129,19 +150,16 @@ export function getDefaultStore(): {
       const dbPath = process.env.NEATEAT_DB_PATH || join(DATA_DIR, 'neateat_peru.sqlite');
       defaultStoreInstance = new NeatEatPeruStore(dbPath);
       defaultDbKind = 'sqlite';
-      defaultDbFallbackReason = null;
     }
   }
-  return {
-    store: defaultStoreInstance,
-    dbKind: defaultDbKind,
-    fallbackReason: defaultDbFallbackReason,
-  };
+  return { store: defaultStoreInstance, dbKind: defaultDbKind };
 }
 
 function applySecurityHeaders(res: ServerResponse): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  if (isProductionRuntime()) {
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  }
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Vary', 'Origin, Cookie');
 }
@@ -252,19 +270,65 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 function getAuthenticatedActor(
   req: IncomingMessage,
   secret: string,
-  nowMs: number
+  nowMs: number,
+  allowBearerHeader = false
 ): SessionActor | null {
   const cookies = parseCookieHeader(req.headers.cookie);
-  return verifySessionCookieValue(cookies[SESSION_COOKIE_NAME], secret, nowMs);
+  const fromCookie = verifySessionCookieValue(cookies[SESSION_COOKIE_NAME], secret, nowMs);
+  if (fromCookie) {
+    return fromCookie;
+  }
+  if (allowBearerHeader) {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      return verifySessionCookieValue(authHeader.slice(7).trim(), secret, nowMs);
+    }
+  }
+  return null;
+}
+
+function collectAllowedHosts(req: IncomingMessage): Set<string> {
+  const allowed = new Set<string>();
+  const addHost = (raw: string | string[] | undefined) => {
+    if (!raw) return;
+    const first = (Array.isArray(raw) ? raw[0] : raw).split(',')[0]?.trim().toLowerCase();
+    if (first) allowed.add(first);
+  };
+
+  addHost(req.headers.host);
+  if (!isProductionRuntime()) {
+    addHost(req.headers['x-forwarded-host']);
+  }
+
+  for (const envHost of [
+    process.env.VERCEL_URL,
+    process.env.VERCEL_BRANCH_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL,
+  ]) {
+    const trimmed = envHost?.trim().toLowerCase();
+    if (trimmed) {
+      allowed.add(trimmed.replace(/^https?:\/\//, '').split('/')[0] || trimmed);
+    }
+  }
+
+  const appUrl = process.env.APP_URL?.trim();
+  if (appUrl) {
+    try {
+      allowed.add(new URL(appUrl).host.toLowerCase());
+    } catch {
+      // Ignorar APP_URL malformada
+    }
+  }
+  return allowed;
 }
 
 function assertSameOriginIfPresent(req: IncomingMessage): void {
   const origin = req.headers.origin;
-  const host = req.headers.host;
-  if (!origin || !host) return;
+  const allowedHosts = collectAllowedHosts(req);
+  if (!origin || allowedHosts.size === 0) return;
   try {
     const parsedOrigin = new URL(origin);
-    if (parsedOrigin.host !== host) {
+    if (!allowedHosts.has(parsedOrigin.host.toLowerCase())) {
       throw new ValidationError('Origen no permitido', 'ORIGIN_FORBIDDEN', 400);
     }
   } catch (err) {
@@ -277,9 +341,10 @@ function requireSession(
   req: IncomingMessage,
   secret: string,
   nowMs: number,
-  requireCsrf: boolean
+  requireCsrf: boolean,
+  allowBearerHeader = false
 ): SessionActor {
-  const actor = getAuthenticatedActor(req, secret, nowMs);
+  const actor = getAuthenticatedActor(req, secret, nowMs, allowBearerHeader);
   if (!actor) {
     throw new AuthHttpError(401, 'UNAUTHENTICATED', 'Sesión requerida o expirada');
   }
@@ -356,16 +421,22 @@ export async function handleNeatEatRequest(
 ): Promise<void> {
   applySecurityHeaders(res);
 
-  const resolved = injectedStore
-    ? {
-        store: injectedStore,
-        dbKind: injectedStore instanceof SupabaseStore ? 'supabase' : 'sqlite',
-        fallbackReason: null,
-      }
-    : getDefaultStore();
-  const appStore = resolved.store;
   const nowMs = options?.nowMs ? options.nowMs() : Date.now();
-  const secureCookies = options?.secureCookies ?? (options?.isProduction ?? isProductionRuntime());
+  const isProd = options?.isProduction ?? isProductionRuntime();
+  const forwardedProto = Array.isArray(req.headers['x-forwarded-proto'])
+    ? req.headers['x-forwarded-proto'][0]
+    : req.headers['x-forwarded-proto'];
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+  const appUrlHeader = process.env.APP_URL?.trim() || '';
+  const isHttpsProxyPreview =
+    !isProd &&
+    ((typeof forwardedProto === 'string' &&
+      forwardedProto.split(',')[0]?.trim().toLowerCase() === 'https') ||
+      originHeader.startsWith('https://') ||
+      appUrlHeader.startsWith('https://'));
+  const allowBearerHeader = !isProd;
+  const secureCookies = options?.secureCookies ?? (isProd || isHttpsProxyPreview);
+  const cookieSameSite: 'Lax' | 'None' = isHttpsProxyPreview ? 'None' : 'Lax';
 
   try {
     let url: URL;
@@ -377,12 +448,14 @@ export async function handleNeatEatRequest(
     const queryHousehold = url.searchParams.get('household') ?? '';
 
     if (req.method === 'GET' && url.pathname === '/api/health') {
+      const resolved = injectedStore
+        ? { store: injectedStore, dbKind: injectedStore instanceof SupabaseStore ? 'supabase' : 'sqlite' }
+        : getDefaultStore();
       sendJson(res, 200, {
-        status: resolved.fallbackReason ? 'degraded' : 'ok',
+        status: 'ok',
         appId: BRAND_CONFIG.internalAppId,
         brand: BRAND_CONFIG.displayName,
         db: resolved.dbKind,
-        ...(resolved.fallbackReason ? { warning: resolved.fallbackReason } : {}),
       });
       return;
     }
@@ -393,6 +466,25 @@ export async function handleNeatEatRequest(
       return;
     }
 
+    // Catálogo público de solo lectura para modo visitante efímero en sessionStorage (sin PII ni escritura).
+    if (req.method === 'GET' && url.pathname === '/api/public/catalog') {
+      sendJson(res, 200, {
+        catalog: {
+          ingredients: PERUVIAN_INGREDIENTS,
+          recipes: PERUVIAN_RECIPES,
+          typicalDishesIns: TYPICAL_PERUVIAN_DISHES_INS,
+        },
+        plans: MANUAL_PLAN_CATALOG,
+        policyVersion: LEGAL_POLICY_VERSION,
+      });
+      return;
+    }
+
+    const resolved = injectedStore
+      ? { store: injectedStore, dbKind: injectedStore instanceof SupabaseStore ? 'supabase' : 'sqlite' }
+      : getDefaultStore();
+    const appStore = resolved.store;
+
     // Rutas de sesión: requieren SESSION_SECRET válido (fail-closed en producción).
     if (req.method === 'POST' && url.pathname === '/api/auth/session') {
       assertSameOriginIfPresent(req);
@@ -400,11 +492,18 @@ export async function handleNeatEatRequest(
       const rawBody = await readJsonBody(req);
       const input = validateCreateSessionRequest(rawBody);
 
-      let actor = getAuthenticatedActor(req, secret, nowMs);
+      let actor = getAuthenticatedActor(req, secret, nowMs, allowBearerHeader);
+      let sessionCookieVal: string | null = null;
       if (!actor) {
         actor = createSessionActor(nowMs);
-        const cookieVal = encodeSessionCookieValue(actor, secret);
-        res.setHeader('Set-Cookie', buildSessionCookieHeader(cookieVal, { secure: secureCookies }));
+        sessionCookieVal = encodeSessionCookieValue(actor, secret);
+        res.setHeader(
+          'Set-Cookie',
+          buildSessionCookieHeader(sessionCookieVal, {
+            secure: secureCookies,
+            sameSite: cookieSameSite,
+          })
+        );
       }
 
       const existingHouseholds = await appStore.listHouseholdsForActor(actor.actorId);
@@ -445,19 +544,26 @@ export async function handleNeatEatRequest(
         activeRole = created.role;
       }
 
+      res.setHeader('Cache-Control', 'no-store');
       sendJson(res, 200, {
         actorId: actor.actorId,
         csrfToken: actor.csrfToken,
         householdCode: activeHouseholdCode,
         role: activeRole,
         expiresAt: new Date(actor.expiresAt * 1000).toISOString(),
+        ...(isHttpsProxyPreview
+          ? { previewSessionToken: sessionCookieVal ?? encodeSessionCookieValue(actor, secret) }
+          : {}),
       });
       return;
     }
 
     if (req.method === 'POST' && url.pathname === '/api/auth/logout') {
       assertSameOriginIfPresent(req);
-      res.setHeader('Set-Cookie', buildClearSessionCookieHeader({ secure: secureCookies }));
+      res.setHeader(
+        'Set-Cookie',
+        buildClearSessionCookieHeader({ secure: secureCookies, sameSite: cookieSameSite })
+      );
       sendJson(res, 200, { status: 'signed_out' });
       return;
     }
@@ -465,7 +571,7 @@ export async function handleNeatEatRequest(
     const secret = resolveSessionSecret(options);
 
     if (req.method === 'POST' && url.pathname === '/api/households/invites') {
-      const actor = requireSession(req, secret, nowMs, true);
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
       const rawBody = await readJsonBody(req);
       const input = validateHouseholdOnlyRequest(rawBody, queryHousehold);
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'create_invite');
@@ -494,7 +600,7 @@ export async function handleNeatEatRequest(
     }
 
     if (req.method === 'POST' && url.pathname === '/api/households/invites/accept') {
-      const actor = requireSession(req, secret, nowMs, true);
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
       const rawBody = await readJsonBody(req);
       const input = validateAcceptInviteRequest(rawBody);
       const tokenHash = hashInviteToken(input.token);
@@ -518,7 +624,7 @@ export async function handleNeatEatRequest(
     }
 
     if (req.method === 'GET' && url.pathname === '/api/bootstrap') {
-      const actor = requireSession(req, secret, nowMs, false);
+      const actor = requireSession(req, secret, nowMs, false, allowBearerHeader);
       const householdCode = validateBootstrapQuery(url.searchParams.get('household'));
       await requireHouseholdAccess(appStore, actor, householdCode, 'read');
 
@@ -541,7 +647,7 @@ export async function handleNeatEatRequest(
     }
 
     if (req.method === 'POST' && url.pathname === '/api/onboarding') {
-      const actor = requireSession(req, secret, nowMs, true);
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
       const rawBody = await readJsonBody(req);
       const input = validateOnboardingRequest(rawBody, queryHousehold);
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'onboarding');
@@ -593,7 +699,7 @@ export async function handleNeatEatRequest(
     }
 
     if (req.method === 'POST' && url.pathname === '/api/profile/reset') {
-      const actor = requireSession(req, secret, nowMs, true);
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
       const rawBody = await readJsonBody(req);
       const input = validateResetHouseholdRequest(rawBody, queryHousehold);
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'reset_household');
@@ -604,7 +710,7 @@ export async function handleNeatEatRequest(
     }
 
     if (req.method === 'POST' && url.pathname === '/api/households/delete') {
-      const actor = requireSession(req, secret, nowMs, true);
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
       const rawBody = await readJsonBody(req);
       const input = validateDeleteHouseholdRequest(rawBody, queryHousehold);
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'delete_household');
@@ -619,7 +725,7 @@ export async function handleNeatEatRequest(
     }
 
     if (req.method === 'GET' && url.pathname === '/api/groceries/export') {
-      const actor = requireSession(req, secret, nowMs, false);
+      const actor = requireSession(req, secret, nowMs, false, allowBearerHeader);
       const householdCode = validateBootstrapQuery(url.searchParams.get('household'));
       await requireHouseholdAccess(appStore, actor, householdCode, 'export_grocery');
 
@@ -649,7 +755,7 @@ export async function handleNeatEatRequest(
     }
 
     if (req.method === 'POST' && url.pathname === '/api/analytics/event') {
-      const actor = requireSession(req, secret, nowMs, true);
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
       const rawBody = await readJsonBody(req);
       const input = validateAnalyticsEventRequest(rawBody, queryHousehold);
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'read');
@@ -670,8 +776,195 @@ export async function handleNeatEatRequest(
       return;
     }
 
+    // V3: Consentimiento separado de analytics_events (PII/email en tabla dedicada).
+    if (req.method === 'POST' && url.pathname === '/api/account/consent') {
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
+      const rawBody = await readJsonBody(req);
+      const input = validateConsentRequest(rawBody, queryHousehold);
+      await requireHouseholdAccess(appStore, actor, input.householdCode, 'read');
+
+      const nowIso = new Date(nowMs).toISOString();
+      const saved = await appStore.saveHouseholdConsent({
+        householdCode: input.householdCode,
+        actorId: actor.actorId,
+        email: input.email,
+        termsPrivacyAccepted: true,
+        termsPrivacyVersion: LEGAL_POLICY_VERSION,
+        termsPrivacyAcceptedAt: nowIso,
+        marketingOptIn: input.marketingOptIn,
+        marketingOptInAt: input.marketingOptIn ? nowIso : null,
+        marketingOptInSource: input.marketingOptIn ? 'signup_checkbox_v3' : null,
+      });
+
+      sendJson(res, 200, {
+        saved: true,
+        termsPrivacyVersion: saved.termsPrivacyVersion,
+        termsPrivacyAcceptedAt: saved.termsPrivacyAcceptedAt,
+        marketingOptIn: saved.marketingOptIn,
+      });
+      return;
+    }
+
+    // V3: Registro rápido e ingreso con correo + contraseña (hash scrypt), preservando el plan del hogar actual.
+    if (req.method === 'POST' && url.pathname === '/api/account/register') {
+      assertSameOriginIfPresent(req);
+      const rawBody = await readJsonBody(req);
+      const input = validateRegisterAccountRequest(rawBody);
+      checkAuthRateLimit(req, `reg:${input.email}`, nowMs);
+
+      const existingByEmail = await appStore.getUserAccountByEmail(input.email);
+      if (existingByEmail) {
+        throw new ValidationError(
+          'Ya existe una cuenta con ese correo. Usa Ingresar.',
+          'EMAIL_ALREADY_EXISTS',
+          409,
+          'email'
+        );
+      }
+
+      let actor = getAuthenticatedActor(req, secret, nowMs, allowBearerHeader);
+      const existingAccountForActor = actor
+        ? await appStore.getUserAccountByActorId(actor.actorId)
+        : null;
+      if (!actor || existingAccountForActor) {
+        actor = createSessionActor(nowMs);
+      }
+
+      const existingHouseholds = await appStore.listHouseholdsForActor(actor.actorId);
+      const householdCode =
+        existingHouseholds.length > 0
+          ? existingHouseholds[0].householdCode
+          : (await appStore.ensureHouseholdWithOwner(generateNewHouseholdCode(), actor.actorId))
+              .householdCode;
+
+      await appStore.ensureHousehold(householdCode);
+      const nowIso = new Date(nowMs).toISOString();
+      const passwordHash = await hashPassword(input.password);
+      const savedAccount = await appStore.createUserAccount({
+        email: input.email,
+        actorId: actor.actorId,
+        passwordHash,
+        householdCode,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+
+      await appStore.saveHouseholdConsent({
+        householdCode,
+        actorId: actor.actorId,
+        email: input.email,
+        termsPrivacyAccepted: true,
+        termsPrivacyVersion: LEGAL_POLICY_VERSION,
+        termsPrivacyAcceptedAt: nowIso,
+        marketingOptIn: false,
+        marketingOptInAt: null,
+        marketingOptInSource: null,
+      });
+
+      const issuedAt = Math.floor(nowMs / 1000);
+      const rotatedActor: SessionActor = {
+        actorId: actor.actorId,
+        csrfToken: createCsrfToken(),
+        issuedAt,
+        expiresAt: issuedAt + SESSION_TTL_SECONDS,
+      };
+      const sessionVal = encodeSessionCookieValue(rotatedActor, secret);
+      res.setHeader(
+        'Set-Cookie',
+        buildSessionCookieHeader(sessionVal, {
+          secure: secureCookies,
+          sameSite: cookieSameSite,
+        })
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      sendJson(res, 201, {
+        account: toPublicAccountSummary(savedAccount),
+        actorId: rotatedActor.actorId,
+        csrfToken: rotatedActor.csrfToken,
+        householdCode,
+        role: 'owner',
+        expiresAt: new Date(rotatedActor.expiresAt * 1000).toISOString(),
+        ...(isHttpsProxyPreview ? { previewSessionToken: sessionVal } : {}),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/account/login') {
+      assertSameOriginIfPresent(req);
+      const rawBody = await readJsonBody(req);
+      const input = validateLoginAccountRequest(rawBody);
+      checkAuthRateLimit(req, `login:${input.email}`, nowMs);
+
+      const account = await appStore.getUserAccountByEmail(input.email);
+      const passwordOk = account ? await verifyPassword(input.password, account.passwordHash) : false;
+      if (!account || !passwordOk) {
+        throw new AuthHttpError(401, 'INVALID_CREDENTIALS', 'Correo o contraseña incorrectos');
+      }
+
+      const issuedAt = Math.floor(nowMs / 1000);
+      const sessionActor: SessionActor = {
+        actorId: account.actorId,
+        csrfToken: createCsrfToken(),
+        issuedAt,
+        expiresAt: issuedAt + SESSION_TTL_SECONDS,
+      };
+      const sessionVal = encodeSessionCookieValue(sessionActor, secret);
+      res.setHeader(
+        'Set-Cookie',
+        buildSessionCookieHeader(sessionVal, {
+          secure: secureCookies,
+          sameSite: cookieSameSite,
+        })
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      sendJson(res, 200, {
+        account: toPublicAccountSummary(account),
+        actorId: sessionActor.actorId,
+        csrfToken: sessionActor.csrfToken,
+        householdCode: account.householdCode,
+        role: 'owner',
+        expiresAt: new Date(sessionActor.expiresAt * 1000).toISOString(),
+        ...(isHttpsProxyPreview ? { previewSessionToken: sessionVal } : {}),
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/account/me') {
+      const actor = getAuthenticatedActor(req, secret, nowMs, allowBearerHeader);
+      if (!actor) {
+        sendJson(res, 200, { authenticated: false, account: null });
+        return;
+      }
+      const account = await appStore.getUserAccountByActorId(actor.actorId);
+      sendJson(res, 200, {
+        authenticated: Boolean(account),
+        account: account ? toPublicAccountSummary(account) : null,
+      });
+      return;
+    }
+
+    // V3: Lectura de suscripción manual Yape/Plin (sin endpoint de escritura para clientes).
+    if (req.method === 'GET' && url.pathname === '/api/account/subscription') {
+      const actor = requireSession(req, secret, nowMs, false, allowBearerHeader);
+      const householdCode = validateBootstrapQuery(url.searchParams.get('household'));
+      await requireHouseholdAccess(appStore, actor, householdCode, 'read');
+
+      const subscription = await appStore.getHouseholdSubscription(householdCode);
+      const consent = await appStore.getHouseholdConsent(householdCode, actor.actorId);
+      const account = await appStore.getUserAccountByActorId(actor.actorId);
+      sendJson(res, 200, {
+        subscription,
+        effectivePlanTier: evaluateEffectivePlanTier(subscription, nowMs),
+        plans: MANUAL_PLAN_CATALOG,
+        consentRegistered: Boolean(consent),
+        marketingOptIn: consent?.marketingOptIn ?? false,
+        accountEmail: account?.email ?? null,
+      });
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/plan/regenerate') {
-      const actor = requireSession(req, secret, nowMs, true);
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
       const rawBody = await readJsonBody(req);
       const input = validateHouseholdOnlyRequest(rawBody, queryHousehold);
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'mutate_plan');
@@ -689,7 +982,7 @@ export async function handleNeatEatRequest(
     }
 
     if (req.method === 'POST' && url.pathname === '/api/plan/swap') {
-      const actor = requireSession(req, secret, nowMs, true);
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
       const rawBody = await readJsonBody(req);
       const input = validateSwapMealRequest(rawBody, queryHousehold);
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'mutate_plan');
@@ -712,7 +1005,7 @@ export async function handleNeatEatRequest(
     }
 
     if (req.method === 'POST' && url.pathname === '/api/plan/toggle-eaten') {
-      const actor = requireSession(req, secret, nowMs, true);
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
       const rawBody = await readJsonBody(req);
       const input = validateToggleMealEatenRequest(rawBody, queryHousehold);
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'mutate_plan');
@@ -746,7 +1039,7 @@ export async function handleNeatEatRequest(
     }
 
     if (req.method === 'POST' && url.pathname === '/api/grocery/toggle') {
-      const actor = requireSession(req, secret, nowMs, true);
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
       const rawBody = await readJsonBody(req);
       const input = validateGroceryToggleRequest(rawBody, queryHousehold);
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'mutate_grocery');
@@ -757,7 +1050,7 @@ export async function handleNeatEatRequest(
     }
 
     if (req.method === 'POST' && url.pathname === '/api/pantry') {
-      const actor = requireSession(req, secret, nowMs, true);
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
       const rawBody = await readJsonBody(req);
       const input = validatePantryUpdateRequest(rawBody, queryHousehold);
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'mutate_pantry');
@@ -785,7 +1078,7 @@ export async function handleNeatEatRequest(
     }
 
     if (req.method === 'POST' && url.pathname === '/api/recipes/import') {
-      const actor = requireSession(req, secret, nowMs, true);
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
       const rawBody = await readJsonBody(req);
       const input = validateImportRecipeRequest(rawBody, queryHousehold);
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'import_recipe');
@@ -815,7 +1108,7 @@ export async function handleNeatEatRequest(
     }
 
     if (req.method === 'POST' && url.pathname === '/api/diary/log') {
-      const actor = requireSession(req, secret, nowMs, true);
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
       const rawBody = await readJsonBody(req);
       const input = validateDiaryLogRequest(rawBody, queryHousehold);
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'mutate_diary');
@@ -843,7 +1136,7 @@ export async function handleNeatEatRequest(
     }
 
     if (req.method === 'POST' && url.pathname === '/api/diary/delete') {
-      const actor = requireSession(req, secret, nowMs, true);
+      const actor = requireSession(req, secret, nowMs, true, allowBearerHeader);
       const rawBody = await readJsonBody(req);
       const input = validateDiaryDeleteRequest(rawBody, queryHousehold);
       await requireHouseholdAccess(appStore, actor, input.householdCode, 'mutate_diary');
@@ -862,6 +1155,10 @@ export async function handleNeatEatRequest(
 
     sendJson(res, 404, { error: 'Ruta no encontrada', code: 'NOT_FOUND' });
   } catch (err) {
+    if (err instanceof StoreConfigError) {
+      sendJson(res, err.statusCode, { error: err.message, code: err.code });
+      return;
+    }
     if (err instanceof AuthConfigError) {
       sendJson(res, err.statusCode, { error: err.message, code: err.code });
       return;

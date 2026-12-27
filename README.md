@@ -20,3 +20,12 @@ Aplicación web *mobile-first* para hogares peruanos orientada a planificar comi
 - `apps/neateat-peru`: servidor HTTP/API, adaptador de persistencia (`node:sqlite` local / Supabase REST) y SPA embebida.
 - `api/index.ts` y `vercel.json`: punto de entrada serverless para despliegue.
 - `docs/`: documentación técnica, benchmark y hojas de ruta.
+
+## Consolidación v3 (estado actual)
+
+- **Persistencia explícita:** `getDefaultStore()` lanza error explícito (`503 STORE_NOT_CONFIGURED`) si faltan credenciales de Supabase en producción/`VERCEL`, evitando fallback silencioso a `:memory:` compartido.
+- **Modo visitante efímero (`sessionStorage`):** el progreso del onboarding se guarda en la pestaña actual (`kuskaplan:v3:guest_draft`) y se borra al cerrarla; el botón «Guardar en cuenta Free» recoge correo y consentimientos separados.
+- **Privacidad y consentimiento (Ley N° 29733):** checkboxes separados para Términos/Privacidad (obligatorio) y novedades por correo (opcional opt-in) guardados en `household_consents`, sin contaminar `analytics_events` (estrictamente seudónimo).
+- **Suscripciones piloto manuales (`manual_yape_plin`):** modelo `household_subscriptions` (`plan_tier`, `billing_mode`, `status`, `period_end`) de solo lectura para el cliente y sin dashboard admin interno ni cobros automáticos.
+- **Footer legal post-hidratación:** aviso no clínico, referencia a Ley N° 29733 y precios referenciales en soles (`S/`).
+- **Siguientes etapas:** v3.1 (migración automática completa, Plus Hogar y Coaches v1 ligero sin white-label) y v4 (ficha nutricional completa `TASK-003`, pasarela y panel soporte).

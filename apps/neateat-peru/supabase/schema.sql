@@ -90,3 +90,47 @@ create index if not exists idx_analytics_events_pseudo_date
   on public.analytics_events (pseudonymous_id, local_date_iso);
 
 alter table public.analytics_events enable row level security;
+
+-- V3: Tablas aditivas y reversibles para consentimiento separado (Ley N° 29733) y suscripción manual Yape/Plin.
+-- No aplicar automáticamente en Supabase remoto sin confirmación explícita.
+-- Rollback seguro: drop table if exists public.household_subscriptions; drop table if exists public.household_consents;
+create table if not exists public.household_consents (
+  household_code text not null references public.households(household_code) on delete cascade,
+  actor_id text not null,
+  email text,
+  terms_privacy_accepted boolean not null check (terms_privacy_accepted = true),
+  terms_privacy_version text not null,
+  terms_privacy_accepted_at timestamptz not null,
+  marketing_opt_in boolean not null default false,
+  marketing_opt_in_at timestamptz,
+  marketing_opt_in_source text,
+  primary key (household_code, actor_id)
+);
+
+alter table public.household_consents enable row level security;
+
+create table if not exists public.household_subscriptions (
+  household_code text primary key references public.households(household_code) on delete cascade,
+  plan_tier text not null default 'free' check (plan_tier in ('free', 'plus_hogar', 'coaches_v1')),
+  billing_mode text not null default 'manual_yape_plin' check (billing_mode = 'manual_yape_plin'),
+  status text not null default 'active' check (status in ('active', 'grace', 'past_due', 'canceled')),
+  period_end timestamptz,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.household_subscriptions enable row level security;
+
+-- V3: Tabla aditiva y reversible para cuentas rápidas (email + hash scrypt) cuando aún no se usa Supabase Auth.
+-- En producción con Supabase configurado se recomienda migrar el login a auth.users (confirmación y recuperación de clave por SMTP/Resend).
+-- No aplicar automáticamente en Supabase remoto sin confirmación explícita.
+-- Rollback seguro: drop table if exists public.user_accounts;
+create table if not exists public.user_accounts (
+  email text primary key,
+  actor_id text not null unique,
+  password_hash text not null,
+  household_code text not null references public.households(household_code) on delete cascade,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+alter table public.user_accounts enable row level security;
