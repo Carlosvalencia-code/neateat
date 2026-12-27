@@ -737,6 +737,118 @@ export function renderWebAppHtml(): string {
       box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
     }
     .toast.show { display: block; }
+
+    /* ===== V3 MINIMAL ADDITIONS (MOBILE FIRST) ===== */
+    .v3-guest-banner {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 10px 12px;
+      margin-bottom: 12px;
+      font-size: 0.76rem;
+      color: var(--muted);
+    }
+    @media (min-width: 600px) {
+      .v3-guest-banner {
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+      }
+    }
+    .v3-guest-banner strong { color: var(--text); }
+    .v3-consent-box {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      font-size: 0.8rem;
+      color: var(--text);
+      line-height: 1.4;
+      cursor: pointer;
+    }
+    .v3-consent-box input[type="checkbox"] {
+      width: 17px;
+      height: 17px;
+      margin-top: 2px;
+      flex-shrink: 0;
+      accent-color: var(--primary);
+    }
+    .v3-plan-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .v3-plan-card {
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px;
+      background: var(--surface);
+    }
+    .v3-plan-card.active {
+      border-color: var(--primary);
+      background: #F8FCF2;
+    }
+    .v3-sub-meta {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 10px 12px;
+      font-size: 0.76rem;
+      margin-top: 10px;
+    }
+    .v3-sub-meta small { color: var(--muted); display: block; font-size: 0.68rem; }
+    .v3-sub-meta strong { color: var(--text); font-size: 0.8rem; }
+    .legal-footer {
+      max-width: 1120px;
+      margin: 18px auto 0;
+      padding: 12px 16px 6px;
+      border-top: 1px solid var(--border);
+      font-size: 0.72rem;
+      color: var(--muted);
+      line-height: 1.45;
+      text-align: center;
+    }
+    .legal-footer strong { color: var(--text); }
+    .auth-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      background: var(--surface-soft);
+      padding: 4px;
+      border-radius: 12px;
+      margin-bottom: 12px;
+    }
+    .auth-tab {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-weight: 700;
+      font-size: 0.84rem;
+      padding: 8px 10px;
+      border-radius: 9px;
+      cursor: pointer;
+    }
+    .auth-tab.active {
+      background: var(--surface);
+      color: var(--primary-dark);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+    }
+    .auth-note {
+      font-size: 0.74rem;
+      color: var(--muted);
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      line-height: 1.4;
+      margin-bottom: 10px;
+    }
   </style>
 </head>
 <body>
@@ -750,6 +862,8 @@ export function renderWebAppHtml(): string {
         </div>
       </div>
       <div class="top-actions" id="topActions">
+        <button class="pill-btn" id="btnOpenAccountModal" title="Ingresar o registrarse para no perder tu plan">👤 <span id="accountBtnLabel">Ingresar</span></button>
+        <button class="pill-btn hidden" id="btnOpenPlanModal" title="Ver estado del plan manual Yape/Plin">💳 <span class="hide-xs">Plan</span></button>
         <button class="pill-btn hidden" id="btnSwitchHousehold" title="Cambiar o compartir código de hogar">🏠 <span class="hide-xs" id="householdCodeText">MI-PLAN</span></button>
         <button class="pill-btn primary hidden" id="btnEditPreferences">⚙️ Ajustar<span class="hide-xs"> plan</span></button>
       </div>
@@ -770,6 +884,16 @@ export function renderWebAppHtml(): string {
        ========================================================= -->
   <section class="wizard-shell hidden" id="wizardShell">
     <div class="wizard-card">
+      <div class="v3-guest-banner" id="guestDraftBanner">
+        <div>
+          <strong>Modo visitante temporal:</strong> tus respuestas se guardan en <span style="font-family:monospace;">sessionStorage</span> y se borran al cerrar esta pestaña.
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;">
+          <button type="button" class="btn btn-outline btn-sm" id="btnClearGuestDraft">Descartar</button>
+          <button type="button" class="btn btn-outline btn-sm" id="btnBannerLogin">Ingresar</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnOpenConsentModal">Guardar en cuenta Free</button>
+        </div>
+      </div>
       <div class="wizard-top">
         <button type="button" class="circle-back" id="wizBack" aria-label="Paso anterior">←</button>
         <div class="wizard-track"><div class="wizard-fill" id="wizProgressFill" style="width:20%"></div></div>
@@ -1093,11 +1217,6 @@ export function renderWebAppHtml(): string {
     </section>
   </main>
 
-  <footer id="legalNoticeFooter" role="contentinfo" style="max-width:960px;margin:16px auto 12px;padding:10px 14px;border-top:1px solid var(--border);font-size:0.74rem;color:var(--muted);line-height:1.4;text-align:center;">
-    <strong>Aviso referencial y privacidad (MVP):</strong> herramienta educativa no clínica; los precios y raciones son referenciales.
-    Tratamiento mínimo de datos conforme a la <strong>Ley N° 29733</strong> (Perú). El propietario del hogar puede eliminar sus datos desde la gestión de hogar (<code>POST /api/households/delete</code>).
-  </footer>
-
   <!-- MOBILE BOTTOM NAVIGATION -->
   <nav class="bottom-nav hidden" id="bottomNav" aria-label="Navegación móvil">
     <button class="b-nav-item active" data-tab="plan">
@@ -1121,6 +1240,9 @@ export function renderWebAppHtml(): string {
       <span>Diario</span>
     </button>
   </nav>
+
+  <!-- FOOTER LEGAL FIJO POST-HIDRATACIÓN -->
+  <div id="legalFooterHost"></div>
 
   <!-- MODAL / BOTTOM SHEET -->
   <div class="modal-backdrop" id="modalBackdrop">
@@ -1227,17 +1349,66 @@ export function renderWebAppHtml(): string {
     }
 
     let csrfToken = '';
+    let previewSessionToken = '';
+    let currentAccount = null;
+
+    function syncAccountUI() {
+      const label = document.getElementById('accountBtnLabel');
+      const banner = document.getElementById('guestDraftBanner');
+      if (label) {
+        label.textContent = currentAccount ? 'Cuenta' : 'Ingresar';
+      }
+      if (banner) {
+        banner.classList.toggle('hidden', Boolean(currentAccount));
+      }
+    }
+
+    async function refreshAccountMe() {
+      try {
+        const headers = {};
+        if (previewSessionToken) {
+          headers['Authorization'] = 'Bearer ' + previewSessionToken;
+        }
+        const res = await fetch('/api/account/me', {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers,
+        });
+        if (!res.ok) return null;
+        const data = await readJsonSafe(res);
+        currentAccount = data.account || null;
+        syncAccountUI();
+        return currentAccount;
+      } catch {
+        return null;
+      }
+    }
+
+    async function readJsonSafe(res) {
+      const text = await res.text();
+      if (!text) return {};
+      try {
+        return JSON.parse(text);
+      } catch {
+        return {};
+      }
+    }
 
     async function ensureSession() {
+      const headers = { 'Content-Type': 'application/json' };
+      if (previewSessionToken) {
+        headers['Authorization'] = 'Bearer ' + previewSessionToken;
+      }
       const res = await fetch('/api/auth/session', {
         method: 'POST',
         credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({})
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.error || 'No se pudo iniciar sesión');
       csrfToken = data.csrfToken || '';
+      previewSessionToken = data.previewSessionToken || '';
       if (data.householdCode) {
         householdCode = data.householdCode;
         localStorage.setItem('neateat_pe_household', householdCode);
@@ -1245,10 +1416,13 @@ export function renderWebAppHtml(): string {
       return data;
     }
 
-    async function api(path, method = 'GET', body = null) {
+    async function api(path, method = 'GET', body = null, retried = false) {
       const sep = path.includes('?') ? '&' : '?';
       const url = path + sep + 'household=' + encodeURIComponent(householdCode);
       const opts = { method, credentials: 'same-origin', headers: {} };
+      if (previewSessionToken) {
+        opts.headers['Authorization'] = 'Bearer ' + previewSessionToken;
+      }
       if (csrfToken && method !== 'GET') {
         opts.headers['X-CSRF-Token'] = csrfToken;
       }
@@ -1257,26 +1431,166 @@ export function renderWebAppHtml(): string {
         opts.body = JSON.stringify({ ...body, householdCode });
       }
       const res = await fetch(url, opts);
-      const data = await res.json();
+      const data = await readJsonSafe(res);
+      if (res.status === 401 && !retried) {
+        previewSessionToken = '';
+        await ensureSession();
+        return api(path, method, body, true);
+      }
       if (!res.ok) throw new Error(data.error || 'Error en servidor');
       return data;
     }
 
+    const GUEST_DRAFT_KEY = 'kuskaplan:v3:guest_draft';
+    let guestOnlyMode = false;
+
+    function readGuestDraft() {
+      try {
+        const raw = window.sessionStorage.getItem(GUEST_DRAFT_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || parsed.schemaVersion !== 1) {
+          window.sessionStorage.removeItem(GUEST_DRAFT_KEY);
+          return null;
+        }
+        return parsed;
+      } catch {
+        return null;
+      }
+    }
+
+    function persistGuestDraft() {
+      try {
+        const draft = {
+          schemaVersion: 1,
+          updatedAt: new Date().toISOString(),
+          name: document.getElementById('wName').value.trim(),
+          sex: document.getElementById('wSex').value,
+          age: Number(document.getElementById('wAge').value) || 28,
+          weightKg: Number(document.getElementById('wWeight').value) || 65,
+          heightCm: Number(document.getElementById('wHeight').value) || 165,
+          activityLevel: document.getElementById('wActivity').value,
+          goal: wiz.goal,
+          activeMealSlots: [...wiz.activeMealSlots],
+          dietStyle: document.getElementById('wDietStyle').value,
+          mealPrepMode: wiz.mealPrepMode,
+          allergies: [...wiz.allergies],
+          forbiddenFoodsCustom: [...wiz.forbiddenCustom],
+          dislikedIngredients: [...wiz.disliked],
+          appliances: [...wiz.appliances],
+          pantryIds: [...wiz.pantryIds],
+          pantryScanText: document.getElementById('wPantryTextInput').value,
+          channel: wiz.channel,
+          weeklyBudgetPen: Number(document.getElementById('wBudgetRange').value) || 180,
+          adults: Number(document.getElementById('wAdults').value) || 1,
+          children: Number(document.getElementById('wChildren').value) || 0,
+        };
+        window.sessionStorage.setItem(GUEST_DRAFT_KEY, JSON.stringify(draft));
+      } catch {
+        // Sin fallback a memoria compartida del servidor si sessionStorage no está disponible.
+      }
+    }
+
+    function clearGuestDraft() {
+      try {
+        window.sessionStorage.removeItem(GUEST_DRAFT_KEY);
+      } catch {
+        // Ignorar
+      }
+    }
+
+    function applyGuestDraftToWizard(draft) {
+      if (!draft) return;
+      document.getElementById('wName').value = draft.name || '';
+      document.getElementById('wSex').value = draft.sex || 'F';
+      document.getElementById('wAge').value = draft.age || 28;
+      document.getElementById('wWeight').value = draft.weightKg || 65;
+      document.getElementById('wHeight').value = draft.heightCm || 165;
+      document.getElementById('wActivity').value = draft.activityLevel || 'moderado';
+      document.getElementById('wDietStyle').value = draft.dietStyle || 'balanceada';
+      document.getElementById('wPantryTextInput').value = draft.pantryScanText || '';
+      document.getElementById('wBudgetRange').value = draft.weeklyBudgetPen || 180;
+      document.getElementById('wBudgetLabel').textContent = 'S/ ' + (draft.weeklyBudgetPen || 180) + ' / sem';
+      document.getElementById('wAdults').value = draft.adults || 1;
+      document.getElementById('wChildren').value = draft.children || 0;
+      wiz.goal = draft.goal || 'mantener';
+      wiz.activeMealSlots = new Set(Array.isArray(draft.activeMealSlots) && draft.activeMealSlots.length ? draft.activeMealSlots : ['desayuno', 'almuerzo', 'snack', 'cena']);
+      wiz.mealPrepMode = Boolean(draft.mealPrepMode);
+      wiz.allergies = new Set(Array.isArray(draft.allergies) ? draft.allergies : []);
+      wiz.forbiddenCustom = new Set(Array.isArray(draft.forbiddenFoodsCustom) ? draft.forbiddenFoodsCustom : []);
+      wiz.disliked = new Set(Array.isArray(draft.dislikedIngredients) ? draft.dislikedIngredients : []);
+      wiz.appliances = new Set(Array.isArray(draft.appliances) && draft.appliances.length ? draft.appliances : ['cocina_gas', 'sarten', 'arrocera', 'licuadora']);
+      wiz.pantryIds = new Set(Array.isArray(draft.pantryIds) ? draft.pantryIds : []);
+      wiz.channel = draft.channel || 'mercado';
+      renderWizardInteractiveControls();
+      updateLiveTdeePreview();
+    }
+
+    function mountLegalFooter() {
+      const host = document.getElementById('legalFooterHost');
+      if (!host) return;
+      host.innerHTML =
+        '<footer class="legal-footer" role="contentinfo">' +
+          '<strong>${BRAND_CONFIG.displayName}</strong> · Aviso no clínico: no reemplaza asesoría médica ni nutricional. ' +
+          'Privacidad según Ley N° 29733 (puedes eliminar tu hogar vía <code>/api/households/delete</code>) · ' +
+          'Precios y nutrición referenciales en soles (S/).' +
+        '</footer>';
+    }
+
     async function bootstrap() {
-      await ensureSession();
-      const data = await api('/api/bootstrap');
-      appData = data;
-      syncViewMode();
+      mountLegalFooter();
+      try {
+        await ensureSession();
+        const data = await api('/api/bootstrap');
+        await refreshAccountMe();
+        guestOnlyMode = false;
+        appData = data;
+        syncViewMode();
+      } catch (err) {
+        // Degradación explícita si faltan credenciales en deploy (sin fallback silencioso a :memory:).
+        const pubRes = await fetch('/api/public/catalog');
+        if (!pubRes.ok) throw err;
+        const pubData = await pubRes.json();
+        guestOnlyMode = true;
+        appData = {
+          state: {
+            config: {
+              householdCode: 'VISITANTE',
+              onboardingCompleted: false,
+              profile: { name: '', sex: 'F', age: 28, weightKg: 65, heightCm: 165, activityLevel: 'moderado', goal: 'mantener' },
+              targets: { bmr: 0, tdee: 0, targetKcal: 1920, proteinG: 105, carbsG: 220, fatG: 65, fiberG: 28 },
+              weeklyBudgetPen: 180,
+              channel: 'mercado',
+              adults: 1,
+              children: 0,
+              dietStyle: 'balanceada',
+              activeMealSlots: ['desayuno', 'almuerzo', 'snack', 'cena'],
+              allergies: [],
+              dislikedIngredients: [],
+              forbiddenFoodsCustom: [],
+              appliances: ['cocina_gas', 'sarten', 'arrocera', 'licuadora'],
+              mealPrepMode: false,
+            },
+            plan: { days: [] },
+            pantryIds: [],
+          },
+          catalog: pubData.catalog,
+          plans: pubData.plans || [],
+        };
+        syncViewMode();
+        showToast('Modo visitante activo (sin persistencia remota)');
+      }
     }
 
     function syncViewMode() {
       const cfg = appData.state.config;
-      const isReady = Boolean(cfg.onboardingCompleted && appData.state.plan.days.length > 0);
+      const isReady = Boolean(!guestOnlyMode && cfg.onboardingCompleted && appData.state.plan.days.length > 0);
 
       document.getElementById('wizardShell').classList.toggle('hidden', isReady);
       document.getElementById('appMain').classList.toggle('hidden', !isReady);
       document.getElementById('desktopNav').classList.toggle('hidden', !isReady);
       document.getElementById('bottomNav').classList.toggle('hidden', !isReady);
+      document.getElementById('btnOpenPlanModal').classList.toggle('hidden', !isReady);
       document.getElementById('btnSwitchHousehold').classList.toggle('hidden', !isReady);
       document.getElementById('btnEditPreferences').classList.toggle('hidden', !isReady);
 
@@ -1287,10 +1601,16 @@ export function renderWebAppHtml(): string {
         renderAllApp();
       } else {
         document.getElementById('topSubLabel').textContent = 'Configura tu plan personalizado en 5 pasos';
+        const savedDraft = readGuestDraft();
+        isHydratingWizard = true;
         initWizardFromConfig(cfg, appData.state.pantryIds);
+        if (savedDraft) applyGuestDraftToWizard(savedDraft);
+        isHydratingWizard = false;
         renderWizardStep();
       }
     }
+
+    let isHydratingWizard = false;
 
     /* ===== WIZARD LOGIC ===== */
     function initWizardFromConfig(cfg, pantryIds) {
@@ -1372,6 +1692,9 @@ export function renderWebAppHtml(): string {
       document.getElementById('wPantryChipsWrap').innerHTML = ings.map((ing) =>
         '<button type="button" class="toggle-chip ' + (wiz.pantryIds.has(ing.id) ? 'selected' : '') + '" data-wiz-pantry="' + esc(ing.id) + '">' + (wiz.pantryIds.has(ing.id) ? '✓ ' : '') + esc(ing.name) + '</button>'
       ).join('');
+      if (!isHydratingWizard) {
+        persistGuestDraft();
+      }
     }
 
     function renderWizardStep() {
@@ -1415,7 +1738,13 @@ export function renderWebAppHtml(): string {
         adults: Number(document.getElementById('wAdults').value) || 1,
         children: Number(document.getElementById('wChildren').value) || 0,
       };
+      if (guestOnlyMode) {
+        persistGuestDraft();
+        openSaveConsentModal(() => submitWizard());
+        return;
+      }
       const res = await api('/api/onboarding', 'POST', payload);
+      clearGuestDraft();
       appData.state = res.state;
       appData.pantryMatches = res.pantryMatches;
       syncViewMode();
@@ -1774,6 +2103,260 @@ export function renderWebAppHtml(): string {
       document.getElementById('modalBackdrop').classList.remove('open');
     }
 
+    function openSaveConsentModal(onAccepted) {
+      persistGuestDraft();
+      document.getElementById('modalSheetBody').innerHTML =
+        '<div class="card-header">' +
+          '<div class="section-title">Términos y condiciones</div>' +
+          '<button type="button" class="btn btn-outline btn-sm" data-action="close-modal">Cerrar</button>' +
+        '</div>' +
+        '<div style="display:grid;gap:10px;margin-bottom:14px;">' +
+          '<label class="v3-consent-box">' +
+            '<input type="checkbox" id="consentTermsCheckbox" />' +
+            '<span>Acepto los Términos de uso y la Política de Privacidad conforme a la Ley N° 29733 (aviso no clínico y precios referenciales en soles).</span>' +
+          '</label>' +
+        '</div>' +
+        '<div id="consentErrorText" style="display:none;color:var(--danger);background:var(--danger-soft);padding:8px 10px;border-radius:10px;font-size:0.78rem;margin-bottom:10px;"></div>' +
+        '<button type="button" class="btn btn-primary btn-block" id="btnSubmitConsent">Aceptar y continuar</button>';
+      document.getElementById('modalBackdrop').classList.add('open');
+
+      document.getElementById('btnSubmitConsent').addEventListener('click', async () => {
+        const termsPrivacyAccepted = Boolean(document.getElementById('consentTermsCheckbox').checked);
+        const errBox = document.getElementById('consentErrorText');
+
+        if (!termsPrivacyAccepted) {
+          errBox.textContent = 'Debes aceptar los Términos y la Política de Privacidad para continuar.';
+          errBox.style.display = 'block';
+          return;
+        }
+        errBox.style.display = 'none';
+        try {
+          if (guestOnlyMode || !csrfToken) {
+            await ensureSession();
+            guestOnlyMode = false;
+          }
+          await api('/api/account/consent', 'POST', {
+            termsPrivacyAccepted: true,
+          });
+          closeModal();
+          showToast('Términos aceptados');
+          if (typeof onAccepted === 'function') {
+            await onAccepted();
+          }
+        } catch (err) {
+          errBox.textContent = err.message || 'No se pudo guardar en este entorno (revisa variables de servidor).';
+          errBox.style.display = 'block';
+        }
+      });
+    }
+
+    async function openPlanModal() {
+      try {
+        if (guestOnlyMode) {
+          await ensureSession();
+          guestOnlyMode = false;
+        }
+        const data = await api('/api/account/subscription');
+        const sub = data.subscription;
+        const statusLabels = {
+          active: 'Vigente',
+          grace: 'En gracia',
+          past_due: 'Vencido · pasa a Free',
+          canceled: 'Baja programada',
+        };
+        const periodLabel = sub.periodEnd
+          ? new Date(sub.periodEnd).toLocaleDateString('es-PE', { day: '2-digit', month: 'short', year: 'numeric' })
+          : 'Sin vencimiento';
+        document.getElementById('modalSheetBody').innerHTML =
+          '<div class="card-header">' +
+            '<div class="section-title">Tu plan (gestión manual Yape/Plin)</div>' +
+            '<button type="button" class="btn btn-outline btn-sm" data-action="close-modal">Cerrar</button>' +
+          '</div>' +
+          '<p class="section-sub">Durante el piloto no hay cobro automático ni panel admin interno. <strong>Coaches v1 ligero</strong> está planificado para v3.1 (plantillas + resumen WhatsApp, sin white-label) y por ahora solo aparece como plan referencial.</p>' +
+          '<div class="v3-sub-meta">' +
+            '<div><small>plan_tier</small><strong>' + esc(sub.planTier) + '</strong></div>' +
+            '<div><small>billing_mode</small><strong>' + esc(sub.billingMode) + '</strong></div>' +
+            '<div><small>status</small><strong>' + esc(statusLabels[sub.status] || sub.status) + '</strong></div>' +
+            '<div><small>period_end</small><strong>' + esc(periodLabel) + '</strong></div>' +
+          '</div>' +
+          '<div class="v3-plan-grid">' +
+            (data.plans || []).map((p) =>
+              '<div class="v3-plan-card ' + (p.tier === data.effectivePlanTier ? 'active' : '') + '">' +
+                '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;">' +
+                  '<strong style="font-size:0.9rem;">' + esc(p.name) + '</strong>' +
+                  '<span style="font-weight:800;color:var(--primary-dark);font-size:0.86rem;">S/ ' + esc(p.referentialPricePen) + '</span>' +
+                '</div>' +
+                '<div class="section-sub" style="margin-top:2px;">' + esc(p.cadence) + '</div>' +
+                '<div style="font-size:0.78rem;margin-top:6px;color:var(--text);">' + esc(p.summary) + '</div>' +
+              '</div>'
+            ).join('') +
+          '</div>' +
+          '<div style="margin-top:12px;">' +
+            '<button type="button" class="btn btn-outline btn-block" id="btnUpdateConsentFromPlan">' +
+              (data.consentRegistered ? 'Ver términos aceptados' : 'Aceptar términos y condiciones') +
+            '</button>' +
+          '</div>';
+        document.getElementById('modalBackdrop').classList.add('open');
+        document.getElementById('btnUpdateConsentFromPlan').addEventListener('click', () => openSaveConsentModal());
+      } catch (err) {
+        showToast(err.message || 'No se pudo cargar el estado del plan');
+      }
+    }
+
+    function openAccountModal(initialMode = 'register') {
+      let mode = initialMode === 'login' ? 'login' : 'register';
+      const render = () => {
+        if (currentAccount) {
+          document.getElementById('modalSheetBody').innerHTML =
+            '<div class="card-header">' +
+              '<div class="section-title">Tu cuenta</div>' +
+              '<button type="button" class="btn btn-outline btn-sm" data-action="close-modal">Cerrar</button>' +
+            '</div>' +
+            '<div class="v3-sub-meta" style="margin-top:0;margin-bottom:12px;">' +
+              '<div><small>Correo guardado</small><strong>' + esc(currentAccount.email) + '</strong></div>' +
+              '<div><small>Código de hogar</small><strong>' + esc(currentAccount.householdCode) + '</strong></div>' +
+            '</div>' +
+            '<div class="auth-note">Tu plan queda vinculado a este correo. En esta vista previa local no se envía correo de confirmación; al conectar Supabase Auth en producción podrás activar confirmación y recuperación de clave.</div>' +
+            '<div style="display:grid;gap:8px;">' +
+              '<button type="button" class="btn btn-primary btn-block" id="btnAccountViewPlans">Ver planes (Free / Plus / Coaches v1)</button>' +
+              '<button type="button" class="btn btn-outline btn-block" id="btnAccountLogout">Cerrar sesión</button>' +
+            '</div>';
+          document.getElementById('modalBackdrop').classList.add('open');
+          document.getElementById('btnAccountViewPlans').addEventListener('click', openPlanModal);
+          document.getElementById('btnAccountLogout').addEventListener('click', async () => {
+            try {
+              const headers = { 'Content-Type': 'application/json' };
+              if (previewSessionToken) headers['Authorization'] = 'Bearer ' + previewSessionToken;
+              await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', headers, body: '{}' });
+            } catch {
+              // Ignorar fallo de red en logout local
+            }
+            csrfToken = '';
+            previewSessionToken = '';
+            currentAccount = null;
+            clearGuestDraft();
+            localStorage.removeItem('neateat_pe_household');
+            householdCode = '';
+            syncAccountUI();
+            closeModal();
+            showToast('Sesión cerrada');
+            await bootstrap();
+          });
+          return;
+        }
+
+        const isReg = mode === 'register';
+        document.getElementById('modalSheetBody').innerHTML =
+          '<div class="card-header">' +
+            '<div class="section-title">Guarda y recupera tu plan</div>' +
+            '<button type="button" class="btn btn-outline btn-sm" data-action="close-modal">Cerrar</button>' +
+          '</div>' +
+          '<div class="auth-tabs">' +
+            '<button type="button" class="auth-tab ' + (isReg ? 'active' : '') + '" id="tabAuthRegister">Crear cuenta</button>' +
+            '<button type="button" class="auth-tab ' + (!isReg ? 'active' : '') + '" id="tabAuthLogin">Ingresar</button>' +
+          '</div>' +
+          '<div style="display:grid;gap:10px;margin-bottom:10px;">' +
+            '<label class="field">Correo electrónico' +
+              '<input type="email" id="authEmailInput" placeholder="tu@correo.com" autocomplete="email" />' +
+            '</label>' +
+            '<label class="field">Contraseña ' + (isReg ? '(mínimo 8 caracteres)' : '') +
+              '<input type="password" id="authPasswordInput" placeholder="••••••••" autocomplete="' + (isReg ? 'new-password' : 'current-password') + '" />' +
+            '</label>' +
+            (isReg
+              ? '<label class="v3-consent-box">' +
+                  '<input type="checkbox" id="authTermsCheckbox" />' +
+                  '<span>Acepto los Términos y la Política de Privacidad (Ley N° 29733).</span>' +
+                '</label>'
+              : '') +
+          '</div>' +
+          (isReg
+            ? '<div class="auth-note">Registro rápido sin correo de confirmación en esta vista previa local. Tu plan actual se guarda al instante en tu cuenta.</div>'
+            : '<div class="auth-note">Ingresa con el correo y contraseña con los que guardaste tu plan.</div>') +
+          '<div id="authErrorText" style="display:none;color:var(--danger);background:var(--danger-soft);padding:8px 10px;border-radius:10px;font-size:0.78rem;margin-bottom:10px;"></div>' +
+          '<button type="button" class="btn btn-primary btn-block" id="btnSubmitAuth">' +
+            (isReg ? 'Crear cuenta y guardar plan' : 'Ingresar y recuperar mi plan') +
+          '</button>' +
+          '<button type="button" class="btn btn-outline btn-block" id="btnGuestSeePlans" style="margin-top:8px;">Ver planes (incluye Coaches v1)</button>';
+
+        document.getElementById('modalBackdrop').classList.add('open');
+        document.getElementById('tabAuthRegister').addEventListener('click', () => { mode = 'register'; render(); });
+        document.getElementById('tabAuthLogin').addEventListener('click', () => { mode = 'login'; render(); });
+        document.getElementById('btnGuestSeePlans').addEventListener('click', openPlanModal);
+
+        document.getElementById('btnSubmitAuth').addEventListener('click', async () => {
+          const email = document.getElementById('authEmailInput').value.trim();
+          const password = document.getElementById('authPasswordInput').value;
+          const errBox = document.getElementById('authErrorText');
+          const btn = document.getElementById('btnSubmitAuth');
+
+          if (!email) {
+            errBox.textContent = 'Ingresa tu correo electrónico.';
+            errBox.style.display = 'block';
+            return;
+          }
+          if (!password || (isReg && password.length < 8)) {
+            errBox.textContent = isReg
+              ? 'La contraseña debe tener al menos 8 caracteres.'
+              : 'Ingresa tu contraseña.';
+            errBox.style.display = 'block';
+            return;
+          }
+          if (isReg && !Boolean(document.getElementById('authTermsCheckbox').checked)) {
+            errBox.textContent = 'Debes aceptar los Términos y la Política de Privacidad.';
+            errBox.style.display = 'block';
+            return;
+          }
+
+          errBox.style.display = 'none';
+          btn.disabled = true;
+          try {
+            const headers = { 'Content-Type': 'application/json' };
+            if (previewSessionToken) {
+              headers['Authorization'] = 'Bearer ' + previewSessionToken;
+            }
+            const endpoint = isReg ? '/api/account/register' : '/api/account/login';
+            const payload = isReg
+              ? { email, password, termsPrivacyAccepted: true }
+              : { email, password };
+            const res = await fetch(endpoint, {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers,
+              body: JSON.stringify(payload),
+            });
+            const data = await readJsonSafe(res);
+            if (!res.ok) {
+              throw new Error(data.error || 'No se pudo completar la operación');
+            }
+            csrfToken = data.csrfToken || '';
+            previewSessionToken = data.previewSessionToken || '';
+            currentAccount = data.account || null;
+            if (data.householdCode) {
+              householdCode = data.householdCode;
+              localStorage.setItem('neateat_pe_household', householdCode);
+            }
+            guestOnlyMode = false;
+            syncAccountUI();
+
+            if (!isReg) {
+              clearGuestDraft();
+            }
+            const boot = await api('/api/bootstrap');
+            appData = boot;
+            closeModal();
+            syncViewMode();
+            showToast(isReg ? '¡Cuenta creada! Tu plan quedó vinculado.' : '¡Bienvenido! Tu plan fue recuperado.');
+          } catch (err) {
+            errBox.textContent = err.message || 'Ocurrió un error al autenticar.';
+            errBox.style.display = 'block';
+          } finally {
+            btn.disabled = false;
+          }
+        });
+      };
+      render();
+    }
+
     function switchTab(target) {
       document.querySelectorAll('[data-tab]').forEach((b) => {
         b.classList.toggle('active', b.getAttribute('data-tab') === target);
@@ -1933,13 +2516,19 @@ export function renderWebAppHtml(): string {
       }
     });
 
-    // Wizard navigation & controls
-    ['wSex', 'wAge', 'wWeight', 'wHeight', 'wActivity'].forEach((id) => {
-      document.getElementById(id).addEventListener('input', updateLiveTdeePreview);
+    // Wizard navigation & controls (persiste borrador efímero en sessionStorage)
+    ['wName', 'wSex', 'wAge', 'wWeight', 'wHeight', 'wActivity', 'wDietStyle', 'wPantryTextInput', 'wAdults', 'wChildren'].forEach((id) => {
+      document.getElementById(id).addEventListener('input', () => {
+        if (['wSex', 'wAge', 'wWeight', 'wHeight', 'wActivity'].includes(id)) {
+          updateLiveTdeePreview();
+        }
+        persistGuestDraft();
+      });
     });
 
     document.getElementById('wBudgetRange').addEventListener('input', (ev) => {
       document.getElementById('wBudgetLabel').textContent = 'S/ ' + ev.target.value + ' / sem';
+      persistGuestDraft();
     });
 
     document.getElementById('btnAddForbidden').addEventListener('click', () => {
@@ -1949,6 +2538,7 @@ export function renderWebAppHtml(): string {
         wiz.forbiddenCustom.add(val);
         inp.value = '';
         renderWizardInteractiveControls();
+        persistGuestDraft();
       }
     });
 
@@ -1959,8 +2549,22 @@ export function renderWebAppHtml(): string {
         wiz.disliked.add(val);
         inp.value = '';
         renderWizardInteractiveControls();
+        persistGuestDraft();
       }
     });
+
+    document.getElementById('btnClearGuestDraft').addEventListener('click', () => {
+      clearGuestDraft();
+      initWizardFromConfig(appData.state.config, []);
+      currentStep = 1;
+      renderWizardStep();
+      showToast('Borrador temporal descartado');
+    });
+
+    document.getElementById('btnOpenAccountModal').addEventListener('click', () => openAccountModal(currentAccount ? 'login' : 'register'));
+    document.getElementById('btnBannerLogin').addEventListener('click', () => openAccountModal('login'));
+    document.getElementById('btnOpenConsentModal').addEventListener('click', () => openAccountModal('register'));
+    document.getElementById('btnOpenPlanModal').addEventListener('click', openPlanModal);
 
     document.getElementById('wizBack').addEventListener('click', () => {
       if (currentStep > 1) {
@@ -1974,7 +2578,11 @@ export function renderWebAppHtml(): string {
         currentStep += 1;
         renderWizardStep();
       } else {
-        await submitWizard();
+        try {
+          await submitWizard();
+        } catch (err) {
+          showToast(err.message || 'No se pudo generar tu plan, intenta nuevamente');
+        }
       }
     });
 
@@ -1984,6 +2592,7 @@ export function renderWebAppHtml(): string {
       document.getElementById('appMain').classList.add('hidden');
       document.getElementById('desktopNav').classList.add('hidden');
       document.getElementById('bottomNav').classList.add('hidden');
+      document.getElementById('btnOpenPlanModal').classList.add('hidden');
       document.getElementById('wizardShell').classList.remove('hidden');
       initWizardFromConfig(appData.state.config, appData.state.pantryIds);
       renderWizardStep();

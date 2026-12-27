@@ -4,6 +4,7 @@ import {
   buildConsolidatedGroceryList,
   buildPlanMealLogId,
   calculateMacroTargets,
+  createDefaultSubscription,
   DEFAULT_TIME_ZONE,
   generateWeeklyMealPlan,
   getLocalDate,
@@ -14,11 +15,14 @@ import {
   type DailyFoodLogEntry,
   type GrocerySummary,
   type HouseholdConfig,
+  type HouseholdConsentRecord,
   type HouseholdInviteRecord,
   type HouseholdMembership,
   type HouseholdRole,
+  type HouseholdSubscriptionRecord,
   type MealSlotType,
   type Recipe,
+  type UserAccountRecord,
   type WeeklyPlan,
 } from '../../../packages/nutrition-core/src/index.ts';
 
@@ -69,6 +73,13 @@ export interface INeatEatStore {
   deleteHousehold(rawCode: string): Promise<{ deleted: boolean; alreadyDeleted: boolean }>;
   recordAnalyticsEvent(event: AnalyticsEventRecord): Promise<void>;
   listAnalyticsEvents(pseudonymousId?: string): Promise<AnalyticsEventRecord[]>;
+  saveHouseholdConsent(record: HouseholdConsentRecord): Promise<HouseholdConsentRecord>;
+  getHouseholdConsent(rawCode: string, actorId: string): Promise<HouseholdConsentRecord | null>;
+  getHouseholdSubscription(rawCode: string): Promise<HouseholdSubscriptionRecord>;
+  upsertHouseholdSubscription(record: HouseholdSubscriptionRecord): Promise<HouseholdSubscriptionRecord>;
+  createUserAccount(record: UserAccountRecord): Promise<UserAccountRecord>;
+  getUserAccountByEmail(email: string): Promise<UserAccountRecord | null>;
+  getUserAccountByActorId(actorId: string): Promise<UserAccountRecord | null>;
 }
 
 /**
@@ -217,6 +228,37 @@ export class NeatEatPeruStore implements INeatEatStore {
         local_date_iso TEXT NOT NULL,
         metadata_json TEXT NOT NULL,
         created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS household_consents (
+        household_code TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        email TEXT,
+        terms_privacy_accepted INTEGER NOT NULL,
+        terms_privacy_version TEXT NOT NULL,
+        terms_privacy_accepted_at TEXT NOT NULL,
+        marketing_opt_in INTEGER NOT NULL DEFAULT 0,
+        marketing_opt_in_at TEXT,
+        marketing_opt_in_source TEXT,
+        PRIMARY KEY (household_code, actor_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS household_subscriptions (
+        household_code TEXT PRIMARY KEY,
+        plan_tier TEXT NOT NULL DEFAULT 'free',
+        billing_mode TEXT NOT NULL DEFAULT 'manual_yape_plin',
+        status TEXT NOT NULL DEFAULT 'active',
+        period_end TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS user_accounts (
+        email TEXT PRIMARY KEY,
+        actor_id TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        household_code TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
     `);
   }
@@ -728,6 +770,9 @@ export class NeatEatPeruStore implements INeatEatStore {
     this.db.prepare('DELETE FROM daily_food_logs WHERE household_code = ?').run(code);
     this.db.prepare('DELETE FROM custom_recipes WHERE household_code = ?').run(code);
     this.db.prepare('DELETE FROM household_invites WHERE household_code = ?').run(code);
+    this.db.prepare('DELETE FROM household_consents WHERE household_code = ?').run(code);
+    this.db.prepare('DELETE FROM household_subscriptions WHERE household_code = ?').run(code);
+    this.db.prepare('DELETE FROM user_accounts WHERE household_code = ?').run(code);
     this.db.prepare('DELETE FROM household_members WHERE household_code = ?').run(code);
     this.db.prepare('DELETE FROM households WHERE household_code = ?').run(code);
 
@@ -783,6 +828,213 @@ export class NeatEatPeruStore implements INeatEatStore {
       metadata: JSON.parse(r.metadata_json) as AnalyticsEventRecord['metadata'],
       createdAt: r.created_at,
     }));
+  }
+
+  public async saveHouseholdConsent(
+    record: HouseholdConsentRecord
+  ): Promise<HouseholdConsentRecord> {
+    const code = normalizeCode(record.householdCode);
+    const normalized: HouseholdConsentRecord = { ...record, householdCode: code };
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO household_consents
+        (household_code, actor_id, email, terms_privacy_accepted, terms_privacy_version, terms_privacy_accepted_at, marketing_opt_in, marketing_opt_in_at, marketing_opt_in_source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        normalized.householdCode,
+        normalized.actorId,
+        normalized.email,
+        normalized.termsPrivacyAccepted ? 1 : 0,
+        normalized.termsPrivacyVersion,
+        normalized.termsPrivacyAcceptedAt,
+        normalized.marketingOptIn ? 1 : 0,
+        normalized.marketingOptInAt,
+        normalized.marketingOptInSource
+      );
+    return normalized;
+  }
+
+  public async getHouseholdConsent(
+    rawCode: string,
+    actorId: string
+  ): Promise<HouseholdConsentRecord | null> {
+    const code = normalizeCode(rawCode);
+    const row = this.db
+      .prepare(
+        `SELECT household_code, actor_id, email, terms_privacy_accepted, terms_privacy_version, terms_privacy_accepted_at, marketing_opt_in, marketing_opt_in_at, marketing_opt_in_source
+         FROM household_consents WHERE household_code = ? AND actor_id = ?`
+      )
+      .get(code, actorId) as
+      | {
+          household_code: string;
+          actor_id: string;
+          email: string | null;
+          terms_privacy_accepted: number;
+          terms_privacy_version: string;
+          terms_privacy_accepted_at: string;
+          marketing_opt_in: number;
+          marketing_opt_in_at: string | null;
+          marketing_opt_in_source: 'signup_checkbox_v3' | null;
+        }
+      | undefined;
+
+    if (!row) return null;
+    return {
+      householdCode: row.household_code,
+      actorId: row.actor_id,
+      email: row.email,
+      termsPrivacyAccepted: true,
+      termsPrivacyVersion: row.terms_privacy_version,
+      termsPrivacyAcceptedAt: row.terms_privacy_accepted_at,
+      marketingOptIn: Boolean(row.marketing_opt_in),
+      marketingOptInAt: row.marketing_opt_in_at,
+      marketingOptInSource: row.marketing_opt_in_source,
+    };
+  }
+
+  public async getHouseholdSubscription(rawCode: string): Promise<HouseholdSubscriptionRecord> {
+    const code = normalizeCode(rawCode);
+    const row = this.db
+      .prepare(
+        `SELECT household_code, plan_tier, billing_mode, status, period_end, updated_at
+         FROM household_subscriptions WHERE household_code = ?`
+      )
+      .get(code) as
+      | {
+          household_code: string;
+          plan_tier: HouseholdSubscriptionRecord['planTier'];
+          billing_mode: HouseholdSubscriptionRecord['billingMode'];
+          status: HouseholdSubscriptionRecord['status'];
+          period_end: string | null;
+          updated_at: string;
+        }
+      | undefined;
+
+    if (!row) {
+      return createDefaultSubscription(code, this.now().toISOString());
+    }
+    return {
+      householdCode: row.household_code,
+      planTier: row.plan_tier,
+      billingMode: row.billing_mode,
+      status: row.status,
+      periodEnd: row.period_end,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  public async upsertHouseholdSubscription(
+    record: HouseholdSubscriptionRecord
+  ): Promise<HouseholdSubscriptionRecord> {
+    const code = normalizeCode(record.householdCode);
+    const normalized: HouseholdSubscriptionRecord = { ...record, householdCode: code };
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO household_subscriptions
+        (household_code, plan_tier, billing_mode, status, period_end, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        normalized.householdCode,
+        normalized.planTier,
+        normalized.billingMode,
+        normalized.status,
+        normalized.periodEnd,
+        normalized.updatedAt
+      );
+    return normalized;
+  }
+
+  public async createUserAccount(record: UserAccountRecord): Promise<UserAccountRecord> {
+    const email = record.email.trim().toLowerCase();
+    const householdCode = normalizeCode(record.householdCode);
+    const existing = this.db
+      .prepare('SELECT email FROM user_accounts WHERE email = ?')
+      .get(email) as { email: string } | undefined;
+    if (existing) {
+      throw new Error('EMAIL_ALREADY_EXISTS');
+    }
+    const existingActor = this.db
+      .prepare('SELECT actor_id FROM user_accounts WHERE actor_id = ?')
+      .get(record.actorId) as { actor_id: string } | undefined;
+    if (existingActor) {
+      throw new Error('ACTOR_ALREADY_REGISTERED');
+    }
+    const normalized: UserAccountRecord = {
+      ...record,
+      email,
+      householdCode,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO user_accounts (email, actor_id, password_hash, household_code, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        normalized.email,
+        normalized.actorId,
+        normalized.passwordHash,
+        normalized.householdCode,
+        normalized.createdAt,
+        normalized.updatedAt
+      );
+    return normalized;
+  }
+
+  public async getUserAccountByEmail(rawEmail: string): Promise<UserAccountRecord | null> {
+    const email = rawEmail.trim().toLowerCase();
+    const row = this.db
+      .prepare(
+        `SELECT email, actor_id, password_hash, household_code, created_at, updated_at
+         FROM user_accounts WHERE email = ?`
+      )
+      .get(email) as
+      | {
+          email: string;
+          actor_id: string;
+          password_hash: string;
+          household_code: string;
+          created_at: string;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      email: row.email,
+      actorId: row.actor_id,
+      passwordHash: row.password_hash,
+      householdCode: row.household_code,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  public async getUserAccountByActorId(actorId: string): Promise<UserAccountRecord | null> {
+    const row = this.db
+      .prepare(
+        `SELECT email, actor_id, password_hash, household_code, created_at, updated_at
+         FROM user_accounts WHERE actor_id = ?`
+      )
+      .get(actorId) as
+      | {
+          email: string;
+          actor_id: string;
+          password_hash: string;
+          household_code: string;
+          created_at: string;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      email: row.email,
+      actorId: row.actor_id,
+      passwordHash: row.password_hash,
+      householdCode: row.household_code,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
   }
 }
 
@@ -1375,5 +1627,187 @@ export class SupabaseStore implements INeatEatStore {
       metadata: r.metadata_json ?? {},
       createdAt: r.created_at,
     }));
+  }
+
+  public async saveHouseholdConsent(
+    record: HouseholdConsentRecord
+  ): Promise<HouseholdConsentRecord> {
+    const code = normalizeCode(record.householdCode);
+    const normalized: HouseholdConsentRecord = { ...record, householdCode: code };
+    await this.rest('household_consents', {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates,return=minimal',
+      body: {
+        household_code: normalized.householdCode,
+        actor_id: normalized.actorId,
+        email: normalized.email,
+        terms_privacy_accepted: normalized.termsPrivacyAccepted,
+        terms_privacy_version: normalized.termsPrivacyVersion,
+        terms_privacy_accepted_at: normalized.termsPrivacyAcceptedAt,
+        marketing_opt_in: normalized.marketingOptIn,
+        marketing_opt_in_at: normalized.marketingOptInAt,
+        marketing_opt_in_source: normalized.marketingOptInSource,
+      },
+    });
+    return normalized;
+  }
+
+  public async getHouseholdConsent(
+    rawCode: string,
+    actorId: string
+  ): Promise<HouseholdConsentRecord | null> {
+    const code = normalizeCode(rawCode);
+    const rows = await this.rest<
+      Array<{
+        household_code: string;
+        actor_id: string;
+        email: string | null;
+        terms_privacy_accepted: boolean;
+        terms_privacy_version: string;
+        terms_privacy_accepted_at: string;
+        marketing_opt_in: boolean;
+        marketing_opt_in_at: string | null;
+        marketing_opt_in_source: 'signup_checkbox_v3' | null;
+      }>
+    >(
+      `household_consents?household_code=eq.${encodeURIComponent(code)}&actor_id=eq.${encodeURIComponent(actorId)}&select=*&limit=1`
+    );
+    const row = rows?.[0];
+    if (!row) return null;
+    return {
+      householdCode: row.household_code,
+      actorId: row.actor_id,
+      email: row.email,
+      termsPrivacyAccepted: true,
+      termsPrivacyVersion: row.terms_privacy_version,
+      termsPrivacyAcceptedAt: row.terms_privacy_accepted_at,
+      marketingOptIn: Boolean(row.marketing_opt_in),
+      marketingOptInAt: row.marketing_opt_in_at,
+      marketingOptInSource: row.marketing_opt_in_source,
+    };
+  }
+
+  public async getHouseholdSubscription(rawCode: string): Promise<HouseholdSubscriptionRecord> {
+    const code = normalizeCode(rawCode);
+    const rows = await this.rest<
+      Array<{
+        household_code: string;
+        plan_tier: HouseholdSubscriptionRecord['planTier'];
+        billing_mode: HouseholdSubscriptionRecord['billingMode'];
+        status: HouseholdSubscriptionRecord['status'];
+        period_end: string | null;
+        updated_at: string;
+      }>
+    >(
+      `household_subscriptions?household_code=eq.${encodeURIComponent(code)}&select=*&limit=1`
+    );
+    const row = rows?.[0];
+    if (!row) return createDefaultSubscription(code);
+    return {
+      householdCode: row.household_code,
+      planTier: row.plan_tier,
+      billingMode: row.billing_mode,
+      status: row.status,
+      periodEnd: row.period_end,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  public async upsertHouseholdSubscription(
+    record: HouseholdSubscriptionRecord
+  ): Promise<HouseholdSubscriptionRecord> {
+    const code = normalizeCode(record.householdCode);
+    const normalized: HouseholdSubscriptionRecord = { ...record, householdCode: code };
+    await this.rest('household_subscriptions', {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates,return=minimal',
+      body: {
+        household_code: normalized.householdCode,
+        plan_tier: normalized.planTier,
+        billing_mode: normalized.billingMode,
+        status: normalized.status,
+        period_end: normalized.periodEnd,
+        updated_at: normalized.updatedAt,
+      },
+    });
+    return normalized;
+  }
+
+  public async createUserAccount(record: UserAccountRecord): Promise<UserAccountRecord> {
+    const email = record.email.trim().toLowerCase();
+    const householdCode = normalizeCode(record.householdCode);
+    const existing = await this.getUserAccountByEmail(email);
+    if (existing) {
+      throw new Error('EMAIL_ALREADY_EXISTS');
+    }
+    const existingActor = await this.getUserAccountByActorId(record.actorId);
+    if (existingActor) {
+      throw new Error('ACTOR_ALREADY_REGISTERED');
+    }
+    const normalized: UserAccountRecord = {
+      ...record,
+      email,
+      householdCode,
+    };
+    await this.rest('user_accounts', {
+      method: 'POST',
+      prefer: 'return=minimal',
+      body: {
+        email: normalized.email,
+        actor_id: normalized.actorId,
+        password_hash: normalized.passwordHash,
+        household_code: normalized.householdCode,
+        created_at: normalized.createdAt,
+        updated_at: normalized.updatedAt,
+      },
+    });
+    return normalized;
+  }
+
+  public async getUserAccountByEmail(rawEmail: string): Promise<UserAccountRecord | null> {
+    const email = rawEmail.trim().toLowerCase();
+    const rows = await this.rest<
+      Array<{
+        email: string;
+        actor_id: string;
+        password_hash: string;
+        household_code: string;
+        created_at: string;
+        updated_at: string;
+      }>
+    >(`user_accounts?email=eq.${encodeURIComponent(email)}&select=*&limit=1`);
+    const row = rows?.[0];
+    if (!row) return null;
+    return {
+      email: row.email,
+      actorId: row.actor_id,
+      passwordHash: row.password_hash,
+      householdCode: row.household_code,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  public async getUserAccountByActorId(actorId: string): Promise<UserAccountRecord | null> {
+    const rows = await this.rest<
+      Array<{
+        email: string;
+        actor_id: string;
+        password_hash: string;
+        household_code: string;
+        created_at: string;
+        updated_at: string;
+      }>
+    >(`user_accounts?actor_id=eq.${encodeURIComponent(actorId)}&select=*&limit=1`);
+    const row = rows?.[0];
+    if (!row) return null;
+    return {
+      email: row.email,
+      actorId: row.actor_id,
+      passwordHash: row.password_hash,
+      householdCode: row.household_code,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
   }
 }

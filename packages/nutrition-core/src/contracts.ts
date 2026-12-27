@@ -170,14 +170,14 @@ const SAFE_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const CONTROL_CHARS_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
 
 export class ValidationError extends Error {
-  public readonly statusCode: 400 | 413 | 415 | 422;
+  public readonly statusCode: 400 | 409 | 413 | 415 | 422 | 429;
   public readonly code: string;
   public readonly field?: string;
 
   constructor(
     message: string,
     code = 'VALIDATION_ERROR',
-    statusCode: 400 | 413 | 415 | 422 = 400,
+    statusCode: 400 | 409 | 413 | 415 | 422 | 429 = 400,
     field?: string
   ) {
     super(message);
