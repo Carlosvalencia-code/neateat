@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createNeatEatAppServer, handleNeatEatRequest, type ServerRuntimeOptions } from '../src/server.ts';
 import { NeatEatPeruStore } from '../src/storage.ts';
+import { renderWebAppHtml } from '../src/ui.ts';
 import {
   authorizeHouseholdAction,
   createSessionActor,
@@ -1014,5 +1015,66 @@ describe('KuskaPlan Piloto WebApp API + Auth + SQLite (@neateat-peru/web)', () =
     const swappedMeal = afterSwap.plan.days[0].meals.find((m) => m.slotType === 'almuerzo');
     assert.equal(swappedMeal?.eaten, false);
     assert.equal(swappedMeal?.eatenLogId, undefined);
+  });
+
+  it('Test 12: Regresión P0 — Aviso legal post-hidratación y cero PII/macros/texto libre en analytics_events', async () => {
+    const html = renderWebAppHtml();
+    assert.ok(html.includes('id="legalNoticeFooter"'));
+    assert.ok(html.includes('Ley N° 29733'));
+    assert.ok(html.includes('referenciales'));
+    assert.ok(html.includes('/api/households/delete'));
+
+    const regStore = new NeatEatPeruStore(':memory:');
+    const owner = createSessionActor();
+    await regStore.ensureHouseholdWithOwner('USR-REG01', owner.actorId);
+    const hdr = {
+      host: 'localhost',
+      'content-type': 'application/json',
+      cookie: `kp_session=${encodeSessionCookieValue(owner, TEST_SESSION_SECRET)}`,
+      'x-csrf-token': owner.csrfToken,
+    };
+    const opts: ServerRuntimeOptions = { sessionSecret: TEST_SESSION_SECRET, secureCookies: false };
+
+    await invokeHandlerWithPreParsedBody(
+      'POST',
+      '/api/onboarding',
+      {
+        householdCode: 'USR-REG01',
+        weeklyBudgetPen: 210,
+        channel: 'mercado',
+        adults: 2,
+        children: 1,
+        dietStyle: 'balanceada',
+        activeMealSlots: ['desayuno', 'almuerzo', 'cena'],
+        allergies: ['mani'],
+        dislikedIngredients: ['palta'],
+        pantryScanText: 'tengo pollo y papa amarilla',
+        profile: {
+          name: 'Persona Sintetica',
+          sex: 'F',
+          age: 34,
+          weightKg: 68,
+          heightCm: 162,
+          activityLevel: 'moderado',
+          goal: 'mantener',
+        },
+      },
+      hdr,
+      regStore,
+      opts
+    );
+
+    const events = await regStore.listAnalyticsEvents();
+    assert.ok(events.length > 0);
+    const metaDump = JSON.stringify(events.map((e) => e.metadata));
+    for (const forbidden of ['Persona Sintetica', 'mani', 'palta', 'papa amarilla', '68', '162', 'USR-REG01', owner.actorId]) {
+      assert.ok(!metaDump.includes(forbidden), `Dato sensible filtrado en metadata de analytics_events: ${forbidden}`);
+    }
+    for (const ev of events) {
+      assert.ok(ev.pseudonymousId.startsWith('ps_'));
+      assert.ok(!ev.pseudonymousId.includes('USR-REG01'));
+      const keys = Object.keys(ev.metadata);
+      assert.ok(keys.every((k) => ['channel', 'slotType', 'itemCount', 'format', 'source', 'mealPrepMode'].includes(k)));
+    }
   });
 });

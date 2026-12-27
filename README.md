@@ -7,8 +7,8 @@ Aplicación web *mobile-first* para hogares peruanos orientada a planificar comi
 ## Estado legal y tareas bloqueantes previas a publicación abierta
 
 1. **Licencia (`TASK-LEGAL-001` — Pendiente):**
-   - El repositorio está configurado temporalmente como `"private": true` y `"license": "UNLICENSED"`.
-   - Antes de cualquier lanzamiento público o incorporación de colaboradores externos, se debe aprobar y documentar la licencia definitiva mediante ADR.
+   - El repositorio público (`Carlosvalencia-code/neateat`) se mantiene temporalmente con `"private": true` y `"license": "UNLICENSED"` en sus `package.json` (verificado por `npm run lint`).
+   - *Nota de coherencia:* al ser un repositorio público en GitHub sin archivo `LICENSE` definitivo, `"UNLICENSED"` significa **todos los derechos reservados temporalmente** mientras se decide vía ADR la licencia comercial u open-source definitiva antes de aceptar colaboradores externos o lanzamiento público.
 2. **Marca comercial (`TASK-LEGAL-002` — Pendiente):**
    - `KuskaPlan` es un candidato provisional (no aprobado legalmente).
    - Queda pendiente la búsqueda fonética y denominativa en **INDECOPI**, verificación de dominios, redes sociales y App Store / Google Play antes de publicar marca definitiva.
