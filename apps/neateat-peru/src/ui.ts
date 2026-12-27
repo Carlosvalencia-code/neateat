@@ -1093,6 +1093,11 @@ export function renderWebAppHtml(): string {
     </section>
   </main>
 
+  <footer id="legalNoticeFooter" role="contentinfo" style="max-width:960px;margin:16px auto 12px;padding:10px 14px;border-top:1px solid var(--border);font-size:0.74rem;color:var(--muted);line-height:1.4;text-align:center;">
+    <strong>Aviso referencial y privacidad (MVP):</strong> herramienta educativa no clínica; los precios y raciones son referenciales.
+    Tratamiento mínimo de datos conforme a la <strong>Ley N° 29733</strong> (Perú). El propietario del hogar puede eliminar sus datos desde la gestión de hogar (<code>POST /api/households/delete</code>).
+  </footer>
+
   <!-- MOBILE BOTTOM NAVIGATION -->
   <nav class="bottom-nav hidden" id="bottomNav" aria-label="Navegación móvil">
     <button class="b-nav-item active" data-tab="plan">

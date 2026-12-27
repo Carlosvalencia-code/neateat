@@ -59,6 +59,8 @@ const MAX_PAYLOAD_BYTES = HTTP_LIMITS.maxPayloadBytes;
 
 let defaultStoreInstance: INeatEatStore | null = null;
 let defaultDbKind: 'supabase' | 'sqlite' = 'sqlite';
+let defaultDbFallbackReason: string | null = null;
+let warnedMemoryFallback = false;
 let ephemeralDevSecret: string | null = null;
 let warnedEphemeralSecret = false;
 
@@ -94,7 +96,11 @@ function resolveSessionSecret(options?: ServerRuntimeOptions): string {
   return ephemeralDevSecret;
 }
 
-export function getDefaultStore(): { store: INeatEatStore; dbKind: 'supabase' | 'sqlite' } {
+export function getDefaultStore(): {
+  store: INeatEatStore;
+  dbKind: 'supabase' | 'sqlite';
+  fallbackReason?: string | null;
+} {
   if (!defaultStoreInstance) {
     const supabaseUrl = process.env.SUPABASE_URL?.trim();
     const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
@@ -102,7 +108,18 @@ export function getDefaultStore(): { store: INeatEatStore; dbKind: 'supabase' | 
     if (supabaseUrl && supabaseKey) {
       defaultStoreInstance = new SupabaseStore(supabaseUrl, supabaseKey);
       defaultDbKind = 'supabase';
+      defaultDbFallbackReason = null;
     } else if (process.env.VERCEL) {
+      const missing: string[] = [];
+      if (!supabaseUrl) missing.push('SUPABASE_URL');
+      if (!supabaseKey) missing.push('SUPABASE_SERVICE_ROLE_KEY');
+      defaultDbFallbackReason = `missing_${missing.join('_and_').toLowerCase()}`;
+      if (!warnedMemoryFallback) {
+        warnedMemoryFallback = true;
+        console.warn(
+          `[AVISO DEPLOY] Persistencia degradada a SQLite en memoria (faltan variables de entorno: ${missing.join(', ')}).`
+        );
+      }
       defaultStoreInstance = new NeatEatPeruStore(':memory:');
       defaultDbKind = 'sqlite';
     } else {
@@ -112,9 +129,14 @@ export function getDefaultStore(): { store: INeatEatStore; dbKind: 'supabase' | 
       const dbPath = process.env.NEATEAT_DB_PATH || join(DATA_DIR, 'neateat_peru.sqlite');
       defaultStoreInstance = new NeatEatPeruStore(dbPath);
       defaultDbKind = 'sqlite';
+      defaultDbFallbackReason = null;
     }
   }
-  return { store: defaultStoreInstance, dbKind: defaultDbKind };
+  return {
+    store: defaultStoreInstance,
+    dbKind: defaultDbKind,
+    fallbackReason: defaultDbFallbackReason,
+  };
 }
 
 function applySecurityHeaders(res: ServerResponse): void {
@@ -335,7 +357,11 @@ export async function handleNeatEatRequest(
   applySecurityHeaders(res);
 
   const resolved = injectedStore
-    ? { store: injectedStore, dbKind: injectedStore instanceof SupabaseStore ? 'supabase' : 'sqlite' }
+    ? {
+        store: injectedStore,
+        dbKind: injectedStore instanceof SupabaseStore ? 'supabase' : 'sqlite',
+        fallbackReason: null,
+      }
     : getDefaultStore();
   const appStore = resolved.store;
   const nowMs = options?.nowMs ? options.nowMs() : Date.now();
@@ -352,10 +378,11 @@ export async function handleNeatEatRequest(
 
     if (req.method === 'GET' && url.pathname === '/api/health') {
       sendJson(res, 200, {
-        status: 'ok',
+        status: resolved.fallbackReason ? 'degraded' : 'ok',
         appId: BRAND_CONFIG.internalAppId,
         brand: BRAND_CONFIG.displayName,
         db: resolved.dbKind,
+        ...(resolved.fallbackReason ? { warning: resolved.fallbackReason } : {}),
       });
       return;
     }
